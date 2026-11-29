@@ -4,7 +4,11 @@
 			:class="['p-6 pr-2 pb-4', { 'shrink-0': isFixedRender }]"
 			@contextmenu.prevent.stop="(event) => handleRightClick(event)"
 		>
-			<ExportModal v-if="!instance.quarantined" ref="exportModal" :instance="instance" />
+			<ExportModal
+				v-if="!instance.quarantined && !originalGameDirectory"
+				ref="exportModal"
+				:instance="instance"
+			/>
 			<ConfirmDeleteInstanceModal
 				ref="deleteConfirmModal"
 				:instances="selectedInstanceToDelete ? [selectedInstanceToDelete] : []"
@@ -43,6 +47,7 @@
 				:status-online="statusOnline"
 				:ping="ping"
 				:minecraft-server="minecraftServer"
+				:can-export="!originalGameDirectory"
 				@repair="() => repairInstance()"
 				@stop="() => stopInstance('InstancePage')"
 				@play="() => startInstance('InstancePage')"
@@ -56,6 +61,18 @@
 		</div>
 		<div :class="['px-6', { 'shrink-0': isFixedRender }]">
 			<NavTabs :links="tabs" />
+			<div
+				v-if="originalGameDirectory"
+				class="mt-4 flex flex-wrap items-center gap-3 rounded-xl bg-surface-2 p-4"
+			>
+				<div class="min-w-0 flex-1">
+					<p class="m-0">{{ formatMessage(messages.originalGameDirectory) }}</p>
+					<p class="m-0 break-all text-sm text-secondary">{{ originalGameDirectory }}</p>
+				</div>
+				<Button @click="openOriginalFolder">
+					<FolderOpenIcon />{{ formatMessage(messages.openOriginalFolder) }}
+				</Button>
+			</div>
 			<LaunchDiagnostic
 				:launch-failure-count="launchFailureCount"
 				@open-java="settingsModal?.showJava()"
@@ -74,7 +91,10 @@
 			/>
 		</div>
 		<div :class="['p-6 pt-4', { 'min-h-0 flex-1 overflow-y-auto': isFixedRender }]">
-			<RouterView v-slot="{ Component }">
+			<RouterView
+				v-if="!originalGameDirectory || displayedInstanceRoute.path.endsWith('/logs')"
+				v-slot="{ Component }"
+			>
 				<template v-if="Component">
 					<Suspense
 						:key="instance.id"
@@ -104,6 +124,7 @@ import {
 	UserPlusIcon,
 } from '@modrinth/assets'
 import {
+	Button,
 	commonMessages,
 	ContextMenu,
 	defineMessages,
@@ -146,7 +167,9 @@ import {
 import {
 	get_full_path,
 	getInstanceIconUrl,
+	getOriginalGameDirectory,
 	kill,
+	openOriginalGameDirectory,
 	refresh_content_updates,
 	remove,
 	run,
@@ -189,6 +212,14 @@ const messages = defineMessages({
 	edit: { id: 'app.instance.action.edit', defaultMessage: 'Edit' },
 	copyPath: { id: 'app.instance.action.copy-path', defaultMessage: 'Copy path' },
 	openFolder: { id: 'app.instance.action.open-folder', defaultMessage: 'Open folder' },
+	originalGameDirectory: {
+		id: 'app.instance.original-game-directory',
+		defaultMessage: 'Minecraft uses this original folder. Manage game files there.',
+	},
+	openOriginalFolder: {
+		id: 'app.instance.open-original-folder',
+		defaultMessage: 'Open original folder',
+	},
 	instanceActionsLabel: {
 		id: 'app.instance.actions.label',
 		defaultMessage: 'Instance actions',
@@ -239,6 +270,21 @@ useQuery(
 	})),
 )
 const instance = computed(() => instanceQuery.data.value)
+const { data: originalGameDirectory } = useQuery(
+	computed(() => {
+		const id = instanceId.value
+		return {
+			queryKey: ['instance-original-directory', id],
+			queryFn: () => getOriginalGameDirectory(id),
+			enabled: !!id,
+		}
+	}),
+)
+
+function openOriginalFolder() {
+	void openOriginalGameDirectory(instanceId.value).catch((error) => handleError(toError(error)))
+}
+
 async function invalidateContent(targetInstanceId: string) {
 	await Promise.all([
 		queryClient.invalidateQueries({ queryKey: instanceKeys.content(targetInstanceId) }),
@@ -517,6 +563,15 @@ const showShareTab = computed(() => {
 })
 
 const tabs = computed(() => {
+	if (originalGameDirectory.value) {
+		return [
+			{
+				label: formatMessage(messages.logsTab),
+				href: `${basePath.value}/logs`,
+				icon: TerminalSquareIcon,
+			},
+		]
+	}
 	const instanceTabs = [
 		{
 			label: formatMessage(messages.contentTab),
@@ -825,7 +880,8 @@ async function deleteSelectedInstance() {
 }
 
 const handleRightClick = (event: MouseEvent) => {
-	const canAddContent = !instance.value?.quarantined
+	const canPlay = !instance.value?.quarantined
+	const canAddContent = canPlay && !originalGameDirectory.value
 
 	options.value?.open(event, [
 		{
@@ -840,7 +896,7 @@ const handleRightClick = (event: MouseEvent) => {
 			id: 'play',
 			label: formatMessage(messages.play),
 			icon: PlayIcon,
-			shown: !playing.value && canAddContent,
+			shown: !playing.value && canPlay,
 			tone: 'brand',
 			action: () => void startInstance('InstancePageContextMenu'),
 		},

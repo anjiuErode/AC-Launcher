@@ -51,6 +51,8 @@ pub fn init<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
             instance_get_linked_modpack_content,
             instance_get_optimal_jre_key,
             instance_get_full_path,
+            instance_get_original_game_directory,
+            instance_open_original_game_directory,
             instance_export_archive,
             instance_restore_archive,
             instance_preview_version_switch,
@@ -701,6 +703,25 @@ pub async fn instance_get_linked_modpack_content(
 #[tauri::command]
 pub async fn instance_get_full_path(instance_id: &str) -> Result<PathBuf> {
     Ok(theseus::instance::get_full_path(instance_id).await?)
+}
+
+#[tauri::command]
+pub async fn instance_get_original_game_directory(instance_id: &str) -> Result<Option<PathBuf>> {
+    Ok(theseus::instance::get_original_game_directory(instance_id, false).await?)
+}
+
+#[tauri::command]
+pub async fn instance_open_original_game_directory<R: Runtime>(
+    app: AppHandle<R>,
+    instance_id: &str,
+) -> Result<()> {
+    let path = theseus::instance::get_original_game_directory(instance_id, true)
+        .await?
+        .context("This instance does not use an original game directory")?;
+    app.opener()
+        .open_path(path.to_string_lossy(), None::<&str>)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    Ok(())
 }
 
 #[tauri::command]

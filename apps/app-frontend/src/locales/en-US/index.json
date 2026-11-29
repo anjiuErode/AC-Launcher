@@ -138,7 +138,7 @@
 		"message": "Installed to {path}"
 	},
 	"app.external-import.launcher-description": {
-		"message": "Select the launcher folder, .minecraft folder, or a version folder. ACL copies saves and settings into a new instance and reuses verified Minecraft assets when available."
+		"message": "Select a launcher folder, .minecraft folder, or version folder. ACL can use the original game folder or copy its data into a new instance."
 	},
 	"app.external-import.launcher": {
 		"message": "Source launcher"
@@ -155,8 +155,11 @@
 	"app.external-import.layout": {
 		"message": "Game data directory"
 	},
-	"app.external-import.select-layout": {
-		"message": "Select the layout used by your launcher"
+	"app.external-import.auto-layout": {
+		"message": "Detect automatically"
+	},
+	"app.external-import.detected-layout": {
+		"message": "Detect automatically ({layout})"
 	},
 	"app.external-import.shared": {
 		"message": "Shared Minecraft folder"
@@ -166,6 +169,18 @@
 	},
 	"app.external-import.custom": {
 		"message": "Custom game folder"
+	},
+	"app.external-import.mode": {
+		"message": "Import method"
+	},
+	"app.external-import.reuse-original": {
+		"message": "Use original game folder"
+	},
+	"app.external-import.copy-game-data": {
+		"message": "Copy game data to ACL"
+	},
+	"app.external-import.reuse-original-hint": {
+		"message": "Minecraft reads and saves worlds, mods, and settings in this original folder. Manage its files in the original folder."
 	},
 	"app.external-import.layout-hint": {
 		"message": "Confirm the folder that contains the saves and mods for this version. Some launchers use a global isolation setting."
@@ -1144,6 +1159,12 @@
 	},
 	"app.instance.action.open-folder": {
 		"message": "Open folder"
+	},
+	"app.instance.original-game-directory": {
+		"message": "Minecraft uses this original folder. Manage game files there."
+	},
+	"app.instance.open-original-folder": {
+		"message": "Open original folder"
 	},
 	"app.instance.action.play": {
 		"message": "Play"

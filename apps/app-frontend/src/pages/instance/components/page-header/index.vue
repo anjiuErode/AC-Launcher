@@ -281,6 +281,7 @@ const props = withDefaults(
 		statusOnline?: boolean
 		ping?: number
 		minecraftServer?: Labrinth.Projects.v3.Project['minecraft_server']
+		canExport?: boolean
 	}>(),
 	{
 		iconSrc: null,
@@ -295,6 +296,7 @@ const props = withDefaults(
 		statusOnline: false,
 		ping: undefined,
 		minecraftServer: undefined,
+		canExport: true,
 	},
 )
 
@@ -364,20 +366,20 @@ const moreActions = computed<ButtonMenuOption[]>(() => {
 	]
 
 	if (!props.instance.quarantined) {
-		actions.push(
-			{
+		if (props.canExport) {
+			actions.push({
 				id: 'export-mrpack',
 				label: formatMessage(messages.exportModpack),
 				icon: PackageIcon,
 				action: () => emit('export'),
-			},
-			{
-				id: 'create-shortcut',
-				label: formatMessage(messages.createShortcut),
-				icon: ExternalIcon,
-				action: () => emit('createShortcut'),
-			},
-		)
+			})
+		}
+		actions.push({
+			id: 'create-shortcut',
+			label: formatMessage(messages.createShortcut),
+			icon: ExternalIcon,
+			action: () => emit('createShortcut'),
+		})
 	}
 
 	if (props.instance.shared_instance?.role === 'member') {

@@ -1569,6 +1569,7 @@ pub(crate) async fn delete_instance_by_id(
 ) -> crate::Result<()> {
     let mut tx = pool.begin().await?;
     crate::launcher::external_assets::forget(instance_id, &mut tx).await?;
+    crate::launcher::external_game_directory::forget(instance_id, &mut tx).await?;
     sqlx::query!(
         "
 		DELETE FROM instances

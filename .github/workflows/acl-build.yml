@@ -68,6 +68,29 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm --filter @modrinth/app run tauri build --config tauri-release.conf.json --bundles nsis
 
+      - name: Build and sign branded setup
+        shell: pwsh
+        env:
+          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content 'apps/app-frontend/package.json' -Raw | ConvertFrom-Json).version
+          $app = (Resolve-Path -LiteralPath 'target/release/ACL.exe').Path
+          if ((Get-Item -LiteralPath $app).VersionInfo.ProductVersion -notin @($version, "$version.0")) {
+            throw 'The launcher version does not match the branded setup version.'
+          }
+          $native = (Resolve-Path -LiteralPath "target/release/bundle/nsis/ACL_${version}_x64-setup.exe").Path
+          $setupRoot = New-Item -ItemType Directory -Path 'target/release/bundle/branded' -Force
+          $setup = Join-Path $setupRoot.FullName "ACL_${version}_x64-setup.exe"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $msbuild = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          if (!$msbuild) { throw 'MSBuild was not found.' }
+          & $msbuild 'apps/app/installer/Installer.proj' /nologo "/p:PayloadPath=$native" "/p:AppPath=$app" "/p:OutputFile=$setup" "/p:InstallerVersion=$version"
+          if ($LASTEXITCODE -ne 0) { throw 'Building the branded setup failed.' }
+          pnpm --filter @modrinth/app exec tauri signer sign $setup | Out-Null
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$setup.sig")) { throw 'Signing the branded setup failed.' }
+
       - name: Verify in-place Windows upgrade from ACL 1.0.0
         if: github.ref == 'refs/heads/codex/acl-1.0.1-build'
         shell: pwsh
@@ -111,15 +134,16 @@ jobs:
       - name: Collect artifacts
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content 'apps/app-frontend/package.json' -Raw | ConvertFrom-Json).version
+          $setup = "ACL_${version}_x64-setup.exe"
+          $update = "ACL_${version}_x64-update.exe"
           New-Item -ItemType Directory -Path out -Force | Out-Null
           Copy-Item target/release/ACL.exe out/
-          Copy-Item target/release/bundle/nsis/*.exe out/ -ErrorAction SilentlyContinue
-          # Tauri v2 的 NSIS 更新包就是安装器本身 + 同名 .sig（没有 .nsis.zip，那是 v1 的形态）
-          Copy-Item target/release/bundle/nsis/*.sig out/ -ErrorAction SilentlyContinue
+          Copy-Item -LiteralPath "target/release/bundle/branded/$setup", "target/release/bundle/branded/$setup.sig" -Destination out/
+          Copy-Item -LiteralPath "target/release/bundle/nsis/$setup" -Destination "out/$update"
+          Copy-Item -LiteralPath "target/release/bundle/nsis/$setup.sig" -Destination "out/$update.sig"
           Get-ChildItem out | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
-          if (-not (Test-Path out/ACL_*_x64-setup.exe.sig)) {
-            Write-Error "missing updater signature: *.exe.sig was not generated (signing key not applied?)"
-          }
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

@@ -5,6 +5,7 @@ import type { InstanceLoader } from './types'
 
 export type DirectoryLauncher = 'pcl2' | 'pclCe' | 'hmcl'
 export type FolderLayout = 'shared' | 'isolated'
+export type DirectoryImportMode = 'copy' | 'link'
 export type CurseForgeCategory = 'modpack' | 'mod' | 'resourcepack' | 'shader' | 'datapack'
 
 export interface ImportSpec {
@@ -90,6 +91,8 @@ type ExternalImportSource =
 			launcher: DirectoryLauncher
 			versionId: string
 			layout: FolderLayout | null
+			layoutOverride: FolderLayout | null
+			importMode: DirectoryImportMode
 			expectedSourcePath: string
 	  }
 	| { type: 'curseForgeArchive'; path: string; manual: ManualFiles | null }
@@ -107,12 +110,14 @@ export function inspectLauncherContent(
 	launcher: DirectoryLauncher,
 	versionId: string,
 	layout: FolderLayout | null,
+	layoutOverride: FolderLayout | null,
 ) {
 	return invoke<LauncherContentPreview>('plugin:import|inspect_launcher_content', {
 		path,
 		launcher,
 		versionId,
 		layout,
+		layoutOverride,
 	})
 }
 

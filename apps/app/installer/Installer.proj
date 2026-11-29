@@ -1,0 +1,50 @@
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+	<PropertyGroup>
+		<CompilerDirectory>$(SystemRoot)\Microsoft.NET\Framework64\v4.0.30319</CompilerDirectory>
+		<WpfDirectory>$(CompilerDirectory)\WPF</WpfDirectory>
+		<SourceDirectory>$(MSBuildThisFileDirectory)</SourceDirectory>
+		<OutputDirectory>$([System.IO.Path]::GetDirectoryName('$(OutputFile)'))</OutputDirectory>
+		<IntermediateDirectory>$(OutputDirectory)\acl-installer-obj</IntermediateDirectory>
+		<InstallerCoreVersion>$([System.Text.RegularExpressions.Regex]::Replace('$(InstallerVersion)', '-hotfix\.[0-9]+$', ''))</InstallerCoreVersion>
+	</PropertyGroup>
+	<Target Name="Build">
+		<Error Condition="'$(OutputFile)' == '' Or '$(OutputDirectory)' == ''" Text="Set OutputFile to the absolute path of the installer to build." />
+		<Error Condition="!Exists('$(PayloadPath)')" Text="Set PayloadPath to the matching ACL NSIS installer." />
+		<Error Condition="!Exists('$(AppPath)')" Text="Set AppPath to the matching ACL.exe packaged in the NSIS installer." />
+		<Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(InstallerVersion)', '^[0-9]+\.[0-9]+\.[0-9]+(-hotfix\.[1-9][0-9]*)?$'))" Text="Set InstallerVersion to the matching ACL version." />
+		<MakeDir Directories="$(OutputDirectory);$(IntermediateDirectory)" />
+		<GetFileHash Files="$(PayloadPath)" Algorithm="SHA256">
+			<Output TaskParameter="Hash" PropertyName="PayloadHash" />
+		</GetFileHash>
+		<GetFileHash Files="$(AppPath)" Algorithm="SHA256">
+			<Output TaskParameter="Hash" PropertyName="AppHash" />
+		</GetFileHash>
+		<WriteLinesToFile File="$(IntermediateDirectory)\payload.sha256" Lines="$(PayloadHash)" Overwrite="true" Encoding="ASCII" />
+		<WriteLinesToFile File="$(IntermediateDirectory)\app.sha256" Lines="$(AppHash)" Overwrite="true" Encoding="ASCII" />
+		<WriteLinesToFile File="$(IntermediateDirectory)\version.txt" Lines="$(InstallerVersion)" Overwrite="true" Encoding="ASCII" />
+		<WriteLinesToFile File="$(IntermediateDirectory)\VersionInfo.cs"
+			Lines="[assembly: System.Reflection.AssemblyFileVersion(&quot;$(InstallerCoreVersion).0&quot;)];[assembly: System.Reflection.AssemblyInformationalVersion(&quot;$(InstallerVersion)&quot;)]"
+			Overwrite="true" Encoding="ASCII" />
+		<ItemGroup>
+			<CompilerArgument Include="/nologo;/warnaserror+;/optimize+;/target:winexe;/platform:x64;/langversion:5;/codepage:65001" />
+			<CompilerArgument Include="/out:&quot;$(OutputFile)&quot;" />
+			<CompilerArgument Include="/win32manifest:&quot;$(SourceDirectory)AclInstaller.manifest&quot;" />
+			<CompilerArgument Include="/win32icon:&quot;$(SourceDirectory)..\icons\icon.ico&quot;" />
+			<CompilerArgument Include="/reference:&quot;$(WpfDirectory)\PresentationFramework.dll&quot;" />
+			<CompilerArgument Include="/reference:&quot;$(WpfDirectory)\PresentationCore.dll&quot;" />
+			<CompilerArgument Include="/reference:&quot;$(WpfDirectory)\WindowsBase.dll&quot;" />
+			<CompilerArgument Include="/reference:&quot;$(CompilerDirectory)\System.Xaml.dll&quot;" />
+			<CompilerArgument Include="/reference:&quot;$(CompilerDirectory)\System.Windows.Forms.dll&quot;" />
+			<CompilerArgument Include="/resource:&quot;$(SourceDirectory)MainWindow.xaml&quot;,AclSetup.Window" />
+			<CompilerArgument Include="/resource:&quot;$(SourceDirectory)..\icons\icon.png&quot;,AclSetup.Logo" />
+			<CompilerArgument Include="/resource:&quot;$(PayloadPath)&quot;,AclSetup.Payload" />
+			<CompilerArgument Include="/resource:&quot;$(IntermediateDirectory)\payload.sha256&quot;,AclSetup.PayloadSha256" />
+			<CompilerArgument Include="/resource:&quot;$(IntermediateDirectory)\app.sha256&quot;,AclSetup.AppSha256" />
+			<CompilerArgument Include="/resource:&quot;$(IntermediateDirectory)\version.txt&quot;,AclSetup.Version" />
+			<CompilerArgument Include="&quot;$(SourceDirectory)Program.cs&quot;;&quot;$(SourceDirectory)InstallerChrome.cs&quot;;&quot;$(SourceDirectory)InstallerBackend.cs&quot;;&quot;$(SourceDirectory)InstallationRelocation.cs&quot;" />
+			<CompilerArgument Include="&quot;$(IntermediateDirectory)\VersionInfo.cs&quot;" />
+		</ItemGroup>
+		<WriteLinesToFile File="$(IntermediateDirectory)\compiler.rsp" Lines="@(CompilerArgument)" Overwrite="true" Encoding="UTF-8" />
+		<Exec WorkingDirectory="$(SourceDirectory)" Command="&quot;$(CompilerDirectory)\csc.exe&quot; @&quot;$(IntermediateDirectory)\compiler.rsp&quot;" />
+	</Target>
+</Project>

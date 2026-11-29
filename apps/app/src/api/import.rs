@@ -39,8 +39,9 @@ pub async fn inspect_launcher_content(
     launcher: launcher_directory::LauncherDirectoryType,
     version_id: String,
     layout: Option<launcher_directory::FolderLayout>,
+    layout_override: Option<launcher_directory::FolderLayout>,
 ) -> Result<launcher_directory::LauncherContentPreview> {
-    Ok(launcher_directory::inspect_content(path, launcher, version_id, layout).await?)
+    Ok(launcher_directory::inspect_content(path, launcher, version_id, layout, layout_override).await?)
 }
 
 #[tauri::command]

@@ -1058,6 +1058,9 @@ async fn reconcile_instance_with_state(
     state: &State,
     allow_protected: bool,
 ) -> crate::Result<()> {
+    if crate::launcher::external_game_directory::is_linked(&metadata.instance.id, &state.pool).await? {
+        return Ok(());
+    }
     if !allow_protected && sync_files_are_protected(metadata) {
         return Ok(());
     }

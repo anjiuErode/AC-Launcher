@@ -41,6 +41,7 @@ mod library;
 
 pub mod download;
 pub(crate) mod external_assets;
+pub(crate) mod external_game_directory;
 pub(crate) mod profile;
 pub mod quick_play_version;
 
@@ -935,9 +936,13 @@ pub(crate) async fn launch_minecraft(
 
     let mut runtime_lease = state.content_store.runtime_cache_lock.read().await;
 
-    let instance_path =
-        get_instance_full_path(&instance.path, &state.directories)
-            .context("resolving instance path")?;
+    let original_game_directory =
+        external_game_directory::validated_path(&instance.id, &state.pool).await?;
+    let instance_path = match &original_game_directory {
+        Some(path) => dunce::simplified(path).to_path_buf(),
+        None => get_instance_full_path(&instance.path, &state.directories)
+            .context("resolving instance path")?,
+    };
 
     let (minecraft, version_index) =
         resolve_minecraft_manifest(&content_set.game_version, state)
@@ -1267,34 +1272,37 @@ pub(crate) async fn launch_minecraft(
 
     command.envs(env_args.iter().cloned());
 
-    if let Err(error) =
-        crate::api::instance::reconcile_synced_packs(&instance.id).await
-    {
-        tracing::warn!(
-            "Failed to reconcile synced packs before launching {}: {error}",
-            instance.id
-        );
-    }
+    if original_game_directory.is_none() {
+        if let Err(error) =
+            crate::api::instance::reconcile_synced_packs(&instance.id).await
+        {
+            tracing::warn!(
+                "Failed to reconcile synced packs before launching {}: {error}",
+                instance.id
+            );
+        }
 
-    if let Err(error) =
-        crate::api::instance::sync_game_options_before_launch(&instance.id)
-            .await
-    {
-        tracing::warn!(
-            "Failed to reconcile game options before launching {}: {error}",
-            instance.id
-        );
-    }
+        if let Err(error) =
+            crate::api::instance::sync_game_options_before_launch(&instance.id)
+                .await
+        {
+            tracing::warn!(
+                "Failed to reconcile game options before launching {}: {error}",
+                instance.id
+            );
+        }
 
-    crate::api::instance::apply_game_options_launcher_overrides(
-        &instance.id,
-        mc_set_options,
-    )
-    .await?;
-
-    crate::state::instances::commands::sync_content_files(&instance.id, state)
+        crate::api::instance::apply_game_options_launcher_overrides(
+            &instance.id,
+            mc_set_options,
+        )
         .await
-        .context("syncing instance content files")?;
+        .context("applying instance game options")?;
+
+        crate::state::instances::commands::sync_content_files(&instance.id, state)
+            .await
+            .context("syncing instance content files")?;
+    }
     let _instance_content_lock =
         state.instance_locks.lock_content(&instance.id).await;
     let current =
@@ -1361,6 +1369,16 @@ pub(crate) async fn launch_minecraft(
         .friends_socket
         .update_status(Some(instance.name.clone()))
         .await;
+
+    if original_game_directory.is_some() {
+        let current =
+            external_game_directory::validated_path(&instance.id, &state.pool).await?;
+        if current != original_game_directory {
+            bail!(ErrorKind::LauncherError(
+                "The original game directory changed during launch".to_string()
+            ));
+        }
+    }
 
     // Create Minecraft child by inserting it into the state
     // This also spawns the process and prepares the subsequent processes

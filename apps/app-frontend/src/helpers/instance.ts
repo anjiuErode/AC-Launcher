@@ -215,6 +215,14 @@ export async function get_full_path(instanceId: string): Promise<string> {
 	return await invoke('plugin:instance|instance_get_full_path', { instanceId })
 }
 
+export function getOriginalGameDirectory(instanceId: string): Promise<string | null> {
+	return invoke('plugin:instance|instance_get_original_game_directory', { instanceId })
+}
+
+export function openOriginalGameDirectory(instanceId: string): Promise<void> {
+	return invoke('plugin:instance|instance_open_original_game_directory', { instanceId })
+}
+
 export async function get_mod_full_path(instanceId: string, projectPath: string): Promise<string> {
 	return await invoke('plugin:instance|instance_get_mod_full_path', { instanceId, projectPath })
 }

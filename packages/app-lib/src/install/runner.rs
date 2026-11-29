@@ -2237,10 +2237,17 @@ async fn run_external_import(
     if let Some(assets) = prepared.assets.as_deref() {
         crate::launcher::external_assets::remember(&instance_id, assets, state).await?;
     }
-    crate::api::pack::import::finish_import(
-        &instance_id, staging.join("payload"), state,
-        InstallProgressReporter::new(job_id, job_state.clone(), state.pool.clone()), details,
-    ).await?;
+    let reporter = InstallProgressReporter::new(job_id, job_state.clone(), state.pool.clone());
+    if let Some(directory) = prepared.linked_directory.as_ref() {
+        crate::launcher::external_game_directory::remember(&instance_id, directory, state).await?;
+        crate::launcher::install_minecraft_for_instance_id_with_reporter(
+            &instance_id, false, Some(reporter), state,
+        ).await?;
+    } else {
+        crate::api::pack::import::finish_import(
+            &instance_id, staging.join("payload"), state, reporter, details,
+        ).await?;
+    }
     Ok(instance_id)
 }
 

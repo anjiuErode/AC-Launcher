@@ -8,7 +8,9 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::state::ModLoader;
+use crate::{
+    launcher::external_game_directory::LinkedGameDirectory, state::ModLoader,
+};
 
 use super::external::InstanceSpec;
 
@@ -33,6 +35,14 @@ pub enum LauncherDirectoryType {
 pub enum FolderLayout {
     Shared,
     Isolated,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectoryImportMode {
+    #[default]
+    Copy,
+    Link,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -71,6 +81,7 @@ struct LauncherRoot {
 pub(super) struct PreparedDirectory {
     pub spec: InstanceSpec,
     pub assets: Option<PathBuf>,
+    pub linked_directory: Option<LinkedGameDirectory>,
 }
 
 #[derive(Default, Deserialize)]
@@ -133,9 +144,10 @@ pub async fn inspect_content(
     launcher: LauncherDirectoryType,
     version_id: String,
     layout: Option<FolderLayout>,
+    layout_override: Option<FolderLayout>,
 ) -> crate::Result<LauncherContentPreview> {
     Ok(tokio::task::spawn_blocking(move || {
-        let (_, source) = resolve_source(&path, launcher, &version_id, layout)?;
+        let (_, source) = resolve_source(&path, launcher, &version_id, layout, layout_override)?;
         let mut preview = LauncherContentPreview {
             source_path: dunce::simplified(&source).to_path_buf(),
             saves: 0,
@@ -166,47 +178,82 @@ pub async fn inspect_content(
     }).await??)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare(
     path: PathBuf,
     launcher: LauncherDirectoryType,
     version_id: String,
     layout: Option<FolderLayout>,
+    layout_override: Option<FolderLayout>,
     expected_source_path: Option<PathBuf>,
+    import_mode: DirectoryImportMode,
     instances: PathBuf,
     staging: PathBuf,
 ) -> crate::Result<PreparedDirectory> {
     Ok(tokio::task::spawn_blocking(move || {
-        let (root, source) = resolve_source(&path, launcher, &version_id, layout)?;
+        let (root, source) = resolve_source(&path, launcher, &version_id, layout, layout_override)?;
         ensure!(expected_source_path.as_deref().is_none_or(|expected| expected == dunce::simplified(&source)),
             "The source game data directory changed. Open the import page and check the updated preview.");
         let instances = fs::canonicalize(instances)?;
-        ensure!(
-            !source.starts_with(&instances) && !instances.starts_with(&source),
-            "The game data directory overlaps the ACL instances directory. Select a separate game data directory."
-        );
+        ensure_disjoint_instance_data(&source, &instances)?;
+        let staging_dir = fs::canonicalize(staging.parent().context("Missing import staging parent directory")?)?;
+        ensure_disjoint_instance_data(&source, &staging_dir)?;
         let spec = version_spec(&root, &version_id)?;
         let assets = root.join("assets");
         let assets = checked_metadata(&assets).is_ok_and(|entry| entry.is_dir()).then_some(assets);
-        fs::create_dir(&staging)?;
-        copy_game_data(&source, &staging)?;
-        Ok::<_, anyhow::Error>(PreparedDirectory { spec, assets })
+        let linked_directory = match import_mode {
+            DirectoryImportMode::Copy => {
+                fs::create_dir(&staging)?;
+                copy_game_data(&source, &staging)?;
+                None
+            }
+            DirectoryImportMode::Link => Some(LinkedGameDirectory::capture(source)?),
+        };
+        Ok::<_, anyhow::Error>(PreparedDirectory { spec, assets, linked_directory })
     }).await??)
 }
 
-fn resolve_source(path: &Path, launcher: LauncherDirectoryType, version_id: &str, layout: Option<FolderLayout>) -> anyhow::Result<(PathBuf, PathBuf)> {
+fn resolve_source(
+    path: &Path,
+    launcher: LauncherDirectoryType,
+    version_id: &str,
+    layout: Option<FolderLayout>,
+    layout_override: Option<FolderLayout>,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
     ensure!(is_single_name(version_id), "Invalid Minecraft version directory name.");
     let root = launcher_root(path)?;
     ensure!(root.selected_version.is_none_or(|id| id == version_id), "The selected Minecraft version changed.");
     let version = root.root.join("versions").join(version_id);
     ensure!(checked_metadata(&version)?.is_dir(), "Missing Minecraft version directory.");
-    let source = match configured_source(&root.root, &version, launcher)? {
-        Some(configured) => configured,
-        None => match layout.context("Select the game data directory used by the source launcher.")? {
+    let configured = if layout_override.is_none() {
+        configured_source(&root.root, &version, launcher)?
+    } else {
+        None
+    };
+    let source = if let Some(configured) = configured {
+        configured
+    } else {
+        match layout_override.or(layout).context("Select the game data directory used by the source launcher.")? {
             FolderLayout::Shared => root.root.clone(),
             FolderLayout::Isolated => version,
-        },
+        }
     };
     Ok((root.root, fs::canonicalize(source)?))
+}
+
+fn ensure_disjoint_instance_data(source: &Path, instances: &Path) -> anyhow::Result<()> {
+    const OVERLAP: &str = "The game data directory overlaps the ACL instances directory. Select a separate game data directory.";
+    ensure!(!source.starts_with(instances), "{OVERLAP}");
+    if instances.starts_with(source) {
+        for name in GAME_DIRS.iter().chain(GAME_FILES) {
+            let candidate = source.join(name);
+            if metadata_if_present(&candidate)?.is_some() {
+                let candidate = fs::canonicalize(candidate)?;
+                ensure!(!instances.starts_with(&candidate) && !candidate.starts_with(instances), "{OVERLAP}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn launcher_root(path: &Path) -> anyhow::Result<LauncherRoot> {
@@ -526,8 +573,8 @@ mod tests {
         assert_eq!(spec.loader, ModLoader::Fabric);
         let shared = scratch.path().join("shared");
         let isolated = scratch.path().join("isolated");
-        copy_game_data(&resolve_source(&root, LauncherDirectoryType::Pcl2, "instance", Some(FolderLayout::Shared))?.1, &shared)?;
-        copy_game_data(&resolve_source(&version, LauncherDirectoryType::Pcl2, "instance", Some(FolderLayout::Isolated))?.1, &isolated)?;
+        copy_game_data(&resolve_source(&root, LauncherDirectoryType::Pcl2, "instance", Some(FolderLayout::Shared), None)?.1, &shared)?;
+        copy_game_data(&resolve_source(&version, LauncherDirectoryType::Pcl2, "instance", Some(FolderLayout::Isolated), None)?.1, &isolated)?;
         assert_eq!(fs::read(shared.join("saves/world/level.dat"))?, b"world");
         assert_eq!(fs::read(isolated.join("mods/mod.jar"))?, b"mod");
         assert!(!shared.join("versions").exists());
@@ -548,7 +595,7 @@ mod tests {
         fs::write(version.join("PCL/Setup.ini"), "VersionArgumentIndie:1\nVersionArgumentIndieV2:False\n")?;
         assert_eq!(configured_source(&root, &version, LauncherDirectoryType::PclCe)?, Some(root.clone()));
         fs::write(version.join("PCL/Setup.ini"), "VersionArgumentIndie:2\nVersionArgumentIndieV2:True\n")?;
-        assert_eq!(resolve_source(&root, LauncherDirectoryType::Pcl2, "instance", Some(FolderLayout::Shared))?.1, version);
+        assert_eq!(resolve_source(&root, LauncherDirectoryType::Pcl2, "instance", Some(FolderLayout::Shared), None)?.1, version);
         fs::create_dir_all(version.join(".hmcl/config"))?;
         fs::write(version.join(".hmcl/config/instance-game-settings.json"), r#"{"overrideProperties":["runningDirectory"],"runningDirectory":""}"#)?;
         assert_eq!(configured_source(&root, &version, LauncherDirectoryType::Hmcl)?, Some(version.clone()));
@@ -583,6 +630,8 @@ mod tests {
             "isolated-pack".into(),
             Some(FolderLayout::Isolated),
             None,
+            None,
+            DirectoryImportMode::Copy,
             instances.clone(),
             staging.clone(),
         ).await?;
@@ -590,7 +639,9 @@ mod tests {
         assert_eq!(fs::read(staging.join("mods/example.jar"))?, b"fixture");
         assert_eq!(fs::read(source.join("mods/example.jar"))?, b"fixture");
 
-        for (layout, instances) in [(FolderLayout::Shared, instances), (FolderLayout::Isolated, versions)] {
+        let mods_instances = root.join("mods/ACL/profiles");
+        fs::create_dir_all(&mods_instances)?;
+        for (layout, instances) in [(FolderLayout::Shared, mods_instances), (FolderLayout::Isolated, versions)] {
             let staging = root.join("rejected-payload");
             let result = prepare(
                 source.clone(),
@@ -598,6 +649,8 @@ mod tests {
                 "isolated-pack".into(),
                 Some(layout),
                 None,
+                None,
+                DirectoryImportMode::Copy,
                 instances,
                 staging.clone(),
             ).await;
@@ -605,13 +658,68 @@ mod tests {
             assert!(format!("{error:#}").contains("game data directory overlaps"));
             assert!(!staging.exists());
         }
-        let preview = inspect_content(source.clone(), LauncherDirectoryType::Pcl2, "isolated-pack".into(), Some(FolderLayout::Isolated)).await?;
+        let preview = inspect_content(source.clone(), LauncherDirectoryType::Pcl2, "isolated-pack".into(), Some(FolderLayout::Isolated), None).await?;
         fs::create_dir(source.join("PCL"))?;
         fs::write(source.join("PCL/Setup.ini"), "VersionArgumentIndieV2:False")?;
         let staging = root.join("changed-payload");
-        let result = prepare(source, LauncherDirectoryType::Pcl2, "isolated-pack".into(), Some(FolderLayout::Isolated), Some(preview.source_path), root.join("ACL/profiles"), staging.clone()).await;
+        let result = prepare(source, LauncherDirectoryType::Pcl2, "isolated-pack".into(), Some(FolderLayout::Isolated), None, Some(preview.source_path), DirectoryImportMode::Copy, root.join("ACL/profiles"), staging.clone()).await;
         assert!(format!("{:#}", result.err().context("changed game data directory was accepted")?).contains("source game data directory changed"));
         assert!(!staging.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_shared_import_uses_root_with_sibling_acl_instances() -> anyhow::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path();
+        let version = root.join("versions/FO");
+        let instances = root.join("ACL/profiles");
+        fs::create_dir_all(version.join("PCL"))?;
+        fs::create_dir_all(version.join("mods"))?;
+        fs::create_dir_all(root.join("saves/world"))?;
+        fs::create_dir_all(&instances)?;
+        fs::write(version.join("FO.json"), r#"{"inheritsFrom":"1.20.1"}"#)?;
+        fs::write(version.join("PCL/Setup.ini"), "VersionArgumentIndieV2:True")?;
+        fs::write(version.join("mods/isolated.jar"), b"isolated")?;
+        fs::write(root.join("saves/world/level.dat"), b"shared")?;
+        fs::write(instances.join("existing.txt"), b"ACL")?;
+
+        let auto = inspect_content(
+            version.clone(), LauncherDirectoryType::Pcl2, "FO".into(),
+            Some(FolderLayout::Shared), None,
+        ).await?;
+        assert_eq!(auto.source_path, dunce::canonicalize(&version)?);
+        let manual = inspect_content(
+            version.clone(), LauncherDirectoryType::Pcl2, "FO".into(),
+            None, Some(FolderLayout::Shared),
+        ).await?;
+        assert_eq!(manual.source_path, dunce::canonicalize(root)?);
+        assert_eq!(manual.saves, 1);
+        assert_eq!(manual.mods, 0);
+
+        let staging = root.join("ACL/payload");
+        prepare(
+            version, LauncherDirectoryType::Pcl2, "FO".into(),
+            None, Some(FolderLayout::Shared), Some(manual.source_path.clone()),
+            DirectoryImportMode::Copy,
+            instances.clone(), staging.clone(),
+        ).await?;
+        assert_eq!(fs::read(staging.join("saves/world/level.dat"))?, b"shared");
+        assert!(!staging.join("mods/isolated.jar").exists());
+        assert!(!staging.join("ACL").exists());
+        assert_eq!(fs::read(root.join("saves/world/level.dat"))?, b"shared");
+        assert_eq!(fs::read(instances.join("existing.txt"))?, b"ACL");
+
+        let linked_staging = root.join("ACL/linked-payload");
+        let linked = prepare(
+            root.to_path_buf(), LauncherDirectoryType::Pcl2, "FO".into(),
+            None, Some(FolderLayout::Shared), Some(manual.source_path),
+            DirectoryImportMode::Link, instances.clone(), linked_staging.clone(),
+        ).await?;
+        assert!(linked.linked_directory.is_some());
+        assert!(!linked_staging.exists());
+        assert_eq!(fs::read(root.join("saves/world/level.dat"))?, b"shared");
+        assert_eq!(fs::read(instances.join("existing.txt"))?, b"ACL");
         Ok(())
     }
 }

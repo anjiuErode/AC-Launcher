@@ -25,3 +25,17 @@ pub async fn get_mod_full_path(
 ) -> crate::Result<PathBuf> {
     Ok(get_full_path(instance_id).await?.join(project_path))
 }
+
+pub async fn get_original_game_directory(
+    instance_id: &str,
+    validate: bool,
+) -> crate::Result<Option<PathBuf>> {
+    let state = State::get().await?;
+    if validate {
+        Ok(crate::launcher::external_game_directory::validated_path(instance_id, &state.pool)
+            .await?
+            .map(|path| dunce::simplified(&path).to_path_buf()))
+    } else {
+        crate::launcher::external_game_directory::recorded_path(instance_id, &state.pool).await
+    }
+}

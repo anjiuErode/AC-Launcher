@@ -4,12 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     install::{InstallPhaseDetails, InstallProgressReporter},
+    launcher::external_game_directory::LinkedGameDirectory,
     state::ModLoader,
 };
 
 use super::{
     curseforge_archive::{self, ManualFiles},
-    launcher_directory::{self, FolderLayout, LauncherDirectoryType},
+    launcher_directory::{self, DirectoryImportMode, FolderLayout, LauncherDirectoryType},
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -25,7 +26,11 @@ pub enum ExternalImportSource {
         version_id: String,
         layout: Option<FolderLayout>,
         #[serde(default)]
+        layout_override: Option<FolderLayout>,
+        #[serde(default)]
         expected_source_path: Option<PathBuf>,
+        #[serde(default)]
+        import_mode: DirectoryImportMode,
     },
     CurseForgeArchive {
         path: PathBuf,
@@ -50,6 +55,7 @@ pub struct InstanceSpec {
 pub(crate) struct PreparedExternalImport {
     pub(crate) spec: InstanceSpec,
     pub(crate) assets: Option<PathBuf>,
+    pub(crate) linked_directory: Option<LinkedGameDirectory>,
 }
 
 pub(crate) fn prepare(
@@ -66,18 +72,20 @@ pub(crate) fn prepare(
                 launcher,
                 version_id,
                 layout,
+                layout_override,
                 expected_source_path,
+                import_mode,
             } => {
                 let prepared = launcher_directory::prepare(
-                    path, launcher, version_id, layout, expected_source_path, instances,
+                    path, launcher, version_id, layout, layout_override, expected_source_path, import_mode, instances,
                     staging.join("payload"),
                 ).await?;
-                Ok(PreparedExternalImport { spec: prepared.spec, assets: prepared.assets })
+                Ok(PreparedExternalImport { spec: prepared.spec, assets: prepared.assets, linked_directory: prepared.linked_directory })
             }
             ExternalImportSource::CurseForgeArchive { path, manual } => {
                 curseforge_archive::prepare(
                     Some(path), None, manual, staging, reporter, details,
-                ).await.map(|spec| PreparedExternalImport { spec, assets: None })
+                ).await.map(|spec| PreparedExternalImport { spec, assets: None, linked_directory: None })
             }
             ExternalImportSource::CurseForgeOnline {
                 project_id,
@@ -87,7 +95,7 @@ pub(crate) fn prepare(
                 curseforge_archive::prepare(
                     None, Some((project_id, file_id)), manual, staging,
                     reporter, details,
-                ).await.map(|spec| PreparedExternalImport { spec, assets: None })
+                ).await.map(|spec| PreparedExternalImport { spec, assets: None, linked_directory: None })
             }
         }
     })

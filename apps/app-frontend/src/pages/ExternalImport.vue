@@ -17,6 +17,7 @@ import {
 	type CurseForgeFile,
 	type CurseForgeProject,
 	curseforgeApiAvailable,
+	type DirectoryImportMode,
 	type DirectoryLauncher,
 	type FolderLayout,
 	importExternalInstance,
@@ -50,7 +51,7 @@ const messages = defineMessages({
 	launcherDescription: {
 		id: 'app.external-import.launcher-description',
 		defaultMessage:
-			'Select the launcher folder, .minecraft folder, or a version folder. ACL copies saves and settings into a new instance and reuses verified Minecraft assets when available.',
+			'Select a launcher folder, .minecraft folder, or version folder. ACL can use the original game folder or copy its data into a new instance.',
 	},
 	launcher: { id: 'app.external-import.launcher', defaultMessage: 'Source launcher' },
 	chooseDirectory: {
@@ -60,13 +61,30 @@ const messages = defineMessages({
 	version: { id: 'app.external-import.version', defaultMessage: 'Minecraft version' },
 	selectVersion: { id: 'app.external-import.select-version', defaultMessage: 'Select a version' },
 	layout: { id: 'app.external-import.layout', defaultMessage: 'Game data directory' },
-	selectLayout: {
-		id: 'app.external-import.select-layout',
-		defaultMessage: 'Select the layout used by your launcher',
+	autoLayout: {
+		id: 'app.external-import.auto-layout',
+		defaultMessage: 'Detect automatically',
+	},
+	detectedLayout: {
+		id: 'app.external-import.detected-layout',
+		defaultMessage: 'Detect automatically ({layout})',
 	},
 	shared: { id: 'app.external-import.shared', defaultMessage: 'Shared Minecraft folder' },
 	isolated: { id: 'app.external-import.isolated', defaultMessage: 'Isolated version folder' },
 	custom: { id: 'app.external-import.custom', defaultMessage: 'Custom game folder' },
+	importMode: { id: 'app.external-import.mode', defaultMessage: 'Import method' },
+	reuseOriginal: {
+		id: 'app.external-import.reuse-original',
+		defaultMessage: 'Use original game folder',
+	},
+	copyGameData: {
+		id: 'app.external-import.copy-game-data',
+		defaultMessage: 'Copy game data to ACL',
+	},
+	reuseOriginalHint: {
+		id: 'app.external-import.reuse-original-hint',
+		defaultMessage: 'Minecraft reads and saves worlds, mods, and settings in this original folder. Manage its files in the original folder.',
+	},
 	layoutHint: {
 		id: 'app.external-import.layout-hint',
 		defaultMessage:
@@ -212,9 +230,19 @@ const launcher = ref<DirectoryLauncher>('pcl2')
 const launcherPath = ref('')
 const versions = ref<Awaited<ReturnType<typeof inspectLauncherVersions>>>([])
 const version = ref('')
-const layout = ref<FolderLayout | ''>('')
+const layoutOverride = ref<FolderLayout | ''>('')
+const importModeOverride = ref<DirectoryImportMode | null>(null)
 const gameData = ref<Awaited<ReturnType<typeof inspectLauncherContent>> | null>(null)
 const selectedVersion = computed(() => versions.value.find((entry) => entry.id === version.value))
+const autoLayout = computed(
+	() => selectedVersion.value?.detectedLayout ?? selectedVersion.value?.suggestedLayout,
+)
+const importMode = computed<DirectoryImportMode>({
+	get: () =>
+		importModeOverride.value ??
+		((layoutOverride.value || autoLayout.value) === 'shared' ? 'link' : 'copy'),
+	set: (mode) => (importModeOverride.value = mode),
+})
 
 const apiAvailable = ref<boolean | null>(null)
 const archivePath = ref('')
@@ -302,7 +330,8 @@ async function chooseLauncherDirectory() {
 async function loadLauncherVersions() {
 	versions.value = []
 	version.value = ''
-	layout.value = ''
+	layoutOverride.value = ''
+	importModeOverride.value = null
 	gameData.value = null
 	if (!launcherPath.value) return
 	versions.value = await inspectLauncherVersions(launcherPath.value, launcher.value)
@@ -313,19 +342,21 @@ async function loadLauncherVersions() {
 }
 
 async function chooseVersion() {
-	layout.value = selectedVersion.value?.suggestedLayout ?? ''
+	layoutOverride.value = ''
+	importModeOverride.value = null
 	await loadGameData()
 }
 
 async function loadGameData() {
 	gameData.value = null
-	if (!selectedVersion.value?.spec || (!selectedVersion.value.detectedLayout && !layout.value))
+	if (!selectedVersion.value?.spec || (!autoLayout.value && !layoutOverride.value))
 		return
 	gameData.value = await inspectLauncherContent(
 		launcherPath.value,
 		launcher.value,
 		version.value,
-		layout.value || null,
+		selectedVersion.value.suggestedLayout,
+		layoutOverride.value || null,
 	)
 }
 
@@ -494,7 +525,9 @@ function importLauncher() {
 			path: launcherPath.value,
 			launcher: launcher.value,
 			versionId: version.value,
-			layout: layout.value || null,
+			layout: selectedVersion.value.suggestedLayout,
+			layoutOverride: layoutOverride.value || null,
+			importMode: importMode.value,
 			expectedSourcePath: gameData.value.sourcePath,
 		},
 		selectedVersion.value.spec.name,
@@ -604,20 +637,34 @@ watch(
 							})
 						}}
 					</p>
-					<p v-if="selectedVersion.detectedLayout" class="m-0 text-sm text-secondary">
-						{{ formatMessage(messages.layout) }} ·
-						{{ formatMessage(messages[selectedVersion.detectedLayout]) }}
-					</p>
-					<label v-else class="flex flex-col gap-1 text-sm font-semibold">
+					<label class="flex flex-col gap-1 text-sm font-semibold">
 						{{ formatMessage(messages.layout) }}
-						<select v-model="layout" class="picker" @change="run(loadGameData)">
-							<option disabled value="">{{ formatMessage(messages.selectLayout) }}</option>
+						<select v-model="layoutOverride" class="picker" @change="run(loadGameData)">
+							<option value="">
+								{{
+									autoLayout
+										? formatMessage(messages.detectedLayout, {
+												layout: formatMessage(messages[autoLayout]),
+											})
+										: formatMessage(messages.autoLayout)
+								}}
+							</option>
 							<option value="shared">{{ formatMessage(messages.shared) }}</option>
 							<option value="isolated">{{ formatMessage(messages.isolated) }}</option>
 						</select>
 					</label>
-					<p v-if="!selectedVersion.detectedLayout" class="m-0 text-sm text-secondary">
+					<p v-if="!autoLayout && !layoutOverride" class="m-0 text-sm text-secondary">
 						{{ formatMessage(messages.layoutHint) }}
+					</p>
+					<label v-if="gameData" class="flex flex-col gap-1 text-sm font-semibold">
+						{{ formatMessage(messages.importMode) }}
+						<select v-model="importMode" class="picker">
+							<option value="link">{{ formatMessage(messages.reuseOriginal) }}</option>
+							<option value="copy">{{ formatMessage(messages.copyGameData) }}</option>
+						</select>
+					</label>
+					<p v-if="gameData && importMode === 'link'" class="m-0 text-sm text-secondary">
+						{{ formatMessage(messages.reuseOriginalHint) }}
 					</p>
 				</template>
 				<div v-if="gameData" class="flex flex-col gap-2 rounded-xl bg-surface-3 p-3">
