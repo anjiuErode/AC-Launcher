@@ -68,6 +68,46 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm --filter @modrinth/app run tauri build --config tauri-release.conf.json --bundles nsis
 
+      - name: Verify in-place Windows upgrade from ACL 1.0.0
+        if: github.ref == 'refs/heads/codex/acl-1.0.1-build'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $previous = Join-Path $env:RUNNER_TEMP 'acl-1.0.0-baseline.exe'
+          Invoke-WebRequest 'https://github.com/anjiuErode/AC-Launcher/releases/download/updater/ACL_1.0.0_x64-setup.exe' -OutFile $previous
+          $baselineHash = '8407944E620C0834338B3719637A31FFE2B25961D9F68ECA707B7C51366A4FC3'
+          if ((Get-FileHash -LiteralPath $previous).Hash -cne $baselineHash) {
+            throw 'The baseline installer differs from the verified 1.0.0 package.'
+          }
+
+          $destination = Join-Path $env:RUNNER_TEMP 'ACL in-place upgrade test'
+          $exe = Join-Path $destination 'ACL.exe'
+          $registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ACL'
+          if (Test-Path -LiteralPath $registration) { throw 'The test runner already has ACL installed.' }
+          $initial = Start-Process -FilePath $previous -ArgumentList "/S /D=$destination" -PassThru -Wait -WindowStyle Hidden
+          if ($initial.ExitCode -ne 0 -or (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -notin @('1.0.0', '1.0.0.0')) {
+            throw 'Could not install the verified ACL 1.0.0 baseline.'
+          }
+
+          $data = Join-Path $destination 'ACLData'
+          New-Item -ItemType Directory -Path $data | Out-Null
+          $fixture = Join-Path $data 'upgrade-fixture.txt'
+          Set-Content -LiteralPath $fixture -Value 'preserve this launcher data' -Encoding utf8NoBOM
+          $fixtureHash = (Get-FileHash -LiteralPath $fixture).Hash
+          $installer = (Resolve-Path -LiteralPath 'target/release/bundle/nsis/ACL_1.0.1_x64-setup.exe').Path
+          $update = Start-Process -FilePath $installer -ArgumentList '/P /UPDATE' -PassThru -Wait -WindowStyle Hidden
+          if ($update.ExitCode -ne 0) { throw "ACL updater installer exited with $($update.ExitCode)." }
+
+          $installedVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+          $built = Get-FileHash -LiteralPath 'target/release/ACL.exe'
+          $installed = Get-FileHash -LiteralPath $exe
+          $registered = (Get-ItemProperty -LiteralPath $registration).InstallLocation.Trim('"')
+          if ($installedVersion -notin @('1.0.1', '1.0.1.0') -or $built.Hash -cne $installed.Hash -or
+              $registered -ne $destination -or (Get-FileHash -LiteralPath $fixture).Hash -cne $fixtureHash) {
+            throw 'The update did not preserve the installation location or data, or installed the wrong executable.'
+          }
+          Write-Host "ACL 1.0.0 updated to $installedVersion in place with the launcher data fixture intact."
+
       - name: Collect artifacts
         shell: pwsh
         run: |
