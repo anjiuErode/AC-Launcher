@@ -35,6 +35,14 @@ pub enum FolderLayout {
     Isolated,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum DetectedLayout {
+    Shared,
+    Isolated,
+    Custom,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LauncherVersionPreview {
@@ -42,6 +50,7 @@ pub struct LauncherVersionPreview {
     pub spec: Option<InstanceSpec>,
     pub error: Option<String>,
     pub suggested_layout: Option<FolderLayout>,
+    detected_layout: Option<DetectedLayout>,
 }
 
 #[derive(Serialize)]
@@ -57,6 +66,11 @@ pub struct LauncherContentPreview {
 struct LauncherRoot {
     root: PathBuf,
     selected_version: Option<String>,
+}
+
+pub(super) struct PreparedDirectory {
+    pub spec: InstanceSpec,
+    pub assets: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -96,13 +110,17 @@ pub async fn inspect_versions(
             {
                 continue;
             }
-            let result = version_spec(&root.root, &id)
-                .and_then(|spec| Ok((spec, infer_layout(&entry.path(), launcher)?)));
-            let (spec, suggested_layout, error) = match result {
-                Ok((spec, layout)) => (Some(spec), layout, None),
-                Err(error) => (None, None, Some(error.to_string())),
+            let version = entry.path();
+            let result = version_spec(&root.root, &id).and_then(|spec| {
+                let detected = configured_source(&root.root, &version, launcher)?;
+                let suggested = if detected.is_none() { suggest_layout(&version)? } else { None };
+                Ok((spec, detected.map(|path| detected_layout(&root.root, &version, &path)), suggested))
+            });
+            let (spec, detected_layout, suggested_layout, error) = match result {
+                Ok((spec, detected, suggested)) => (Some(spec), detected, suggested, None),
+                Err(error) => (None, None, None, Some(error.to_string())),
             };
-            output.push(LauncherVersionPreview { id, spec, error, suggested_layout });
+            output.push(LauncherVersionPreview { id, spec, error, suggested_layout, detected_layout });
         }
         output.sort_by(|a, b| a.id.cmp(&b.id));
         ensure!(!output.is_empty(), "No Java Edition versions found in the selected directory.");
@@ -112,11 +130,12 @@ pub async fn inspect_versions(
 
 pub async fn inspect_content(
     path: PathBuf,
+    launcher: LauncherDirectoryType,
     version_id: String,
-    layout: FolderLayout,
+    layout: Option<FolderLayout>,
 ) -> crate::Result<LauncherContentPreview> {
     Ok(tokio::task::spawn_blocking(move || {
-        let (_, source) = resolve_source(&path, &version_id, layout)?;
+        let (_, source) = resolve_source(&path, launcher, &version_id, layout)?;
         let mut preview = LauncherContentPreview {
             source_path: dunce::simplified(&source).to_path_buf(),
             saves: 0,
@@ -151,37 +170,43 @@ pub(super) async fn prepare(
     path: PathBuf,
     launcher: LauncherDirectoryType,
     version_id: String,
-    layout: FolderLayout,
+    layout: Option<FolderLayout>,
+    expected_source_path: Option<PathBuf>,
     instances: PathBuf,
     staging: PathBuf,
-) -> crate::Result<InstanceSpec> {
+) -> crate::Result<PreparedDirectory> {
     Ok(tokio::task::spawn_blocking(move || {
-        let (root, source) = resolve_source(&path, &version_id, layout)?;
-        let source = fs::canonicalize(source)?;
+        let (root, source) = resolve_source(&path, launcher, &version_id, layout)?;
+        ensure!(expected_source_path.as_deref().is_none_or(|expected| expected == dunce::simplified(&source)),
+            "The source game data directory changed. Open the import page and check the updated preview.");
         let instances = fs::canonicalize(instances)?;
         ensure!(
             !source.starts_with(&instances) && !instances.starts_with(&source),
             "The game data directory overlaps the ACL instances directory. Select a separate game data directory."
         );
         let spec = version_spec(&root, &version_id)?;
-        infer_layout(&root.join("versions").join(&version_id), launcher)?;
+        let assets = root.join("assets");
+        let assets = checked_metadata(&assets).is_ok_and(|entry| entry.is_dir()).then_some(assets);
         fs::create_dir(&staging)?;
         copy_game_data(&source, &staging)?;
-        Ok::<_, anyhow::Error>(spec)
+        Ok::<_, anyhow::Error>(PreparedDirectory { spec, assets })
     }).await??)
 }
 
-fn resolve_source(path: &Path, version_id: &str, layout: FolderLayout) -> anyhow::Result<(PathBuf, PathBuf)> {
+fn resolve_source(path: &Path, launcher: LauncherDirectoryType, version_id: &str, layout: Option<FolderLayout>) -> anyhow::Result<(PathBuf, PathBuf)> {
     ensure!(is_single_name(version_id), "Invalid Minecraft version directory name.");
     let root = launcher_root(path)?;
     ensure!(root.selected_version.is_none_or(|id| id == version_id), "The selected Minecraft version changed.");
     let version = root.root.join("versions").join(version_id);
     ensure!(checked_metadata(&version)?.is_dir(), "Missing Minecraft version directory.");
-    let source = match layout {
-        FolderLayout::Shared => root.root.clone(),
-        FolderLayout::Isolated => version,
+    let source = match configured_source(&root.root, &version, launcher)? {
+        Some(configured) => configured,
+        None => match layout.context("Select the game data directory used by the source launcher.")? {
+            FolderLayout::Shared => root.root.clone(),
+            FolderLayout::Isolated => version,
+        },
     };
-    Ok((root.root, source))
+    Ok((root.root, fs::canonicalize(source)?))
 }
 
 fn launcher_root(path: &Path) -> anyhow::Result<LauncherRoot> {
@@ -292,65 +317,130 @@ fn is_game_version_id(value: &str) -> bool {
             && value.as_bytes()[..2].iter().all(u8::is_ascii_digit))
 }
 
-fn infer_layout(path: &Path, launcher: LauncherDirectoryType) -> anyhow::Result<Option<FolderLayout>> {
+fn detected_layout(root: &Path, version: &Path, source: &Path) -> DetectedLayout {
+    if source == root {
+        DetectedLayout::Shared
+    } else if source == version {
+        DetectedLayout::Isolated
+    } else {
+        DetectedLayout::Custom
+    }
+}
+
+fn configured_source(root: &Path, version: &Path, launcher: LauncherDirectoryType) -> anyhow::Result<Option<PathBuf>> {
     match launcher {
         LauncherDirectoryType::Pcl2 | LauncherDirectoryType::PclCe => {
-            let pcl = path.join("PCL");
-            if metadata_if_present(&pcl)?.is_some()
-                && metadata_if_present(&pcl.join("Setup.ini"))?.is_some()
-            {
-                let bytes = read_small_file(&pcl.join("Setup.ini"))?;
+            if let Some(bytes) = read_optional_settings(version, &["PCL", "Setup.ini"])? {
                 let text = String::from_utf8_lossy(&bytes);
-                let settings: Vec<_> = text.lines().filter_map(|line| line.split_once([':', '='])).collect();
-                for (key, values) in [("VersionArgumentIndieV2", ("true", "false")), ("VersionArgumentIndie", ("1", "2"))] {
-                    if let Some((_, value)) = settings.iter().find(|(name, _)| name.trim_matches(['\u{feff}', ' ']).eq_ignore_ascii_case(key)) {
-                        let value = value.trim();
-                        if value.eq_ignore_ascii_case(values.0) { return Ok(Some(FolderLayout::Isolated)); }
-                        if value.eq_ignore_ascii_case(values.1) { return Ok(Some(FolderLayout::Shared)); }
-                    }
+                let setting = |key: &str| {
+                    text.trim_start_matches('\u{feff}').lines()
+                        .filter_map(|line| line.split_once([':', '=']))
+                        .find(|(name, _)| name.trim().eq_ignore_ascii_case(key))
+                        .map(|(_, value)| value.trim())
+                };
+                match setting("VersionArgumentIndieV2").map(str::to_ascii_lowercase).as_deref() {
+                    Some("true") => return Ok(Some(version.to_path_buf())),
+                    Some("false") => return Ok(Some(root.to_path_buf())),
+                    _ => {}
+                }
+                match setting("VersionArgumentIndie") {
+                    Some("1") => return Ok(Some(version.to_path_buf())),
+                    Some("2") => return Ok(Some(root.to_path_buf())),
+                    _ => {}
                 }
             }
         }
-        LauncherDirectoryType::Hmcl => {
-            if metadata_if_present(&path.join("modpack.cfg"))?.is_some() {
-                return Ok(Some(FolderLayout::Isolated));
-            }
-            let metadata = path.join(".hmcl");
-            let config = metadata.join("config");
-            let current = config.join("instance-game-settings.json");
-            if metadata_if_present(&metadata)?.is_some()
-                && metadata_if_present(&config)?.is_some()
-                && metadata_if_present(&current)?.is_some()
-            {
-                let settings: serde_json::Value = serde_json::from_slice(&read_small_file(&current)?)?;
-                let overrides_dir = settings.get("overrideProperties").and_then(serde_json::Value::as_array).is_some_and(|properties| properties.iter().any(|property| property.as_str() == Some("runningDirectory")));
-                if overrides_dir {
-                    let directory = settings.get("runningDirectory").and_then(serde_json::Value::as_str).unwrap_or_default();
-                    if directory.trim().is_empty() {
-                        return Ok(Some(FolderLayout::Isolated));
-                    }
-                    let running = fs::canonicalize(directory).context("HMCL's custom game directory is unavailable.")?;
-                    if running == path { return Ok(Some(FolderLayout::Isolated)); }
-                    if path.parent().and_then(Path::parent) == Some(running.as_path()) { return Ok(Some(FolderLayout::Shared)); }
-                    bail!("Import of a custom HMCL game directory is unsupported.");
-                }
-            }
-            let settings = path.join("hmclversion.cfg");
-            if metadata_if_present(&settings)?.is_some() {
-                let settings: serde_json::Value = serde_json::from_slice(&read_small_file(&settings)?)?;
-                if settings.get("usesGlobal").and_then(serde_json::Value::as_bool) != Some(true) {
-                    return match settings.get("gameDirType").and_then(serde_json::Value::as_str) {
-                        Some("VERSION_FOLDER") => Ok(Some(FolderLayout::Isolated)),
-                        Some("ROOT_FOLDER") => Ok(Some(FolderLayout::Shared)),
-                        Some("CUSTOM") => bail!("Import of a custom HMCL game directory is unsupported."),
-                        _ => Ok(None),
-                    };
-                }
-            }
+        LauncherDirectoryType::Hmcl => return hmcl_source(root, version),
+    }
+    Ok(None)
+}
+
+fn hmcl_source(root: &Path, version: &Path) -> anyhow::Result<Option<PathBuf>> {
+    if metadata_if_present(&version.join("modpack.cfg"))?.is_some_and(|entry| entry.is_file()) {
+        return Ok(Some(version.to_path_buf()));
+    }
+
+    let workspace = root.parent().filter(|_| root.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".minecraft"))).unwrap_or(root);
+    let settings = read_optional_json(version, &[".hmcl", "config", "instance-game-settings.json"])?;
+    if let Some(settings) = &settings {
+        let directory = settings.get("runningDirectory").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let overrides = settings.get("overrideProperties").and_then(serde_json::Value::as_array)
+            .is_some_and(|properties| properties.iter().any(|property| property.as_str() == Some("runningDirectory")));
+        if overrides || !directory.trim().is_empty() {
+            return Ok(Some(hmcl_running_directory(workspace, version, directory)?));
         }
     }
-    if metadata_if_present(&path.join("mods"))?.is_some() || metadata_if_present(&path.join("saves"))?.is_some() {
-        return Ok(Some(FolderLayout::Isolated));
+
+    if settings.is_none()
+        && let Some(legacy) = read_optional_json(version, &["hmclversion.cfg"])?
+        && legacy.get("usesGlobal").and_then(serde_json::Value::as_bool) != Some(true)
+    {
+        let mode = legacy.get("gameDirType");
+        return match (mode.and_then(serde_json::Value::as_str), mode.and_then(serde_json::Value::as_u64)) {
+            (Some("VERSION_FOLDER" | "1"), _) | (_, Some(1)) => Ok(Some(version.to_path_buf())),
+            (Some("ROOT_FOLDER" | "0"), _) | (_, Some(0)) => Ok(Some(root.to_path_buf())),
+            (Some("CUSTOM" | "2"), _) | (_, Some(2)) => {
+                let directory = legacy.get("gameDir").and_then(serde_json::Value::as_str).unwrap_or_default();
+                Ok(Some(hmcl_running_directory(workspace, version, directory)?))
+            }
+            _ => Ok(None),
+        };
+    }
+
+    if let Some(config) = read_optional_json(workspace, &[".hmcl", "config", "game-settings.json"])? {
+        let launcher = read_optional_json(workspace, &[".hmcl", "config", "launcher-settings.json"])?;
+        let default_preset = launcher.as_ref().and_then(|settings| settings.get("defaultGameSettingsPreset"));
+        let parent = settings.as_ref().and_then(|settings| settings.get("parent"));
+        let presets = config.get("presets").and_then(serde_json::Value::as_array);
+        let preset = presets.and_then(|presets| {
+            let find = |id: &serde_json::Value| presets.iter().find(|preset| preset.get("id") == Some(id));
+            parent.and_then(find).or_else(|| default_preset.and_then(find)).or_else(|| presets.first())
+        });
+        let directory = preset.and_then(|preset| preset.get("runningDirectory")).and_then(serde_json::Value::as_str).unwrap_or_default();
+        return Ok(Some(hmcl_running_directory(workspace, root, directory)?));
+    }
+
+    Ok(None)
+}
+
+fn hmcl_running_directory(workspace: &Path, fallback: &Path, directory: &str) -> anyhow::Result<PathBuf> {
+    if directory.trim().is_empty() {
+        return Ok(fallback.to_path_buf());
+    }
+    let path = workspace.join(directory);
+    ensure!(checked_metadata(&path).is_ok_and(|entry| entry.is_dir()), "HMCL's custom game directory is unavailable: {}", path.display());
+    Ok(fs::canonicalize(path)?)
+}
+
+fn read_optional_settings(root: &Path, parts: &[&str]) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut path = root.to_path_buf();
+    for part in parts {
+        path.push(part);
+        if metadata_if_present(&path)?.is_none() {
+            return Ok(None);
+        }
+    }
+    read_small_file(&path).map(Some)
+}
+
+fn read_optional_json(root: &Path, parts: &[&str]) -> anyhow::Result<Option<serde_json::Value>> {
+    read_optional_settings(root, parts)?.map(|bytes| {
+        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+            .with_context(|| format!("Invalid launcher settings in {}", root.join(parts.join("/")).display()))
+    }).transpose()
+}
+
+fn suggest_layout(version: &Path) -> anyhow::Result<Option<FolderLayout>> {
+    for name in ["mods", "saves"] {
+        let directory = version.join(name);
+        if metadata_if_present(&directory)?.is_some_and(|entry| entry.is_dir()) {
+            for entry in fs::read_dir(directory)? {
+                let file_type = entry?.file_type()?;
+                if (name == "mods" && file_type.is_file()) || (name == "saves" && file_type.is_dir()) {
+                    return Ok(Some(FolderLayout::Isolated));
+                }
+            }
+        }
     }
     Ok(None)
 }
@@ -436,8 +526,8 @@ mod tests {
         assert_eq!(spec.loader, ModLoader::Fabric);
         let shared = scratch.path().join("shared");
         let isolated = scratch.path().join("isolated");
-        copy_game_data(&resolve_source(&root, "instance", FolderLayout::Shared)?.1, &shared)?;
-        copy_game_data(&resolve_source(&version, "instance", FolderLayout::Isolated)?.1, &isolated)?;
+        copy_game_data(&resolve_source(&root, LauncherDirectoryType::Pcl2, "instance", Some(FolderLayout::Shared))?.1, &shared)?;
+        copy_game_data(&resolve_source(&version, LauncherDirectoryType::Pcl2, "instance", Some(FolderLayout::Isolated))?.1, &isolated)?;
         assert_eq!(fs::read(shared.join("saves/world/level.dat"))?, b"world");
         assert_eq!(fs::read(isolated.join("mods/mod.jar"))?, b"mod");
         assert!(!shared.join("versions").exists());
@@ -451,13 +541,23 @@ mod tests {
     #[test]
     fn pcli_and_hmcl_layout_metadata_is_recognized() -> anyhow::Result<()> {
         let scratch = tempfile::tempdir()?;
-        let version = scratch.path();
+        let root = fs::canonicalize(scratch.path())?;
+        let version = root.join("versions/instance");
+        fs::create_dir_all(&version)?;
         fs::create_dir(version.join("PCL"))?;
         fs::write(version.join("PCL/Setup.ini"), "VersionArgumentIndie:1\nVersionArgumentIndieV2:False\n")?;
-        assert_eq!(infer_layout(version, LauncherDirectoryType::PclCe)?, Some(FolderLayout::Shared));
+        assert_eq!(configured_source(&root, &version, LauncherDirectoryType::PclCe)?, Some(root.clone()));
+        fs::write(version.join("PCL/Setup.ini"), "VersionArgumentIndie:2\nVersionArgumentIndieV2:True\n")?;
+        assert_eq!(resolve_source(&root, LauncherDirectoryType::Pcl2, "instance", Some(FolderLayout::Shared))?.1, version);
         fs::create_dir_all(version.join(".hmcl/config"))?;
         fs::write(version.join(".hmcl/config/instance-game-settings.json"), r#"{"overrideProperties":["runningDirectory"],"runningDirectory":""}"#)?;
-        assert_eq!(infer_layout(version, LauncherDirectoryType::Hmcl)?, Some(FolderLayout::Isolated));
+        assert_eq!(configured_source(&root, &version, LauncherDirectoryType::Hmcl)?, Some(version.clone()));
+        let custom = root.join("custom");
+        fs::create_dir(&custom)?;
+        fs::write(version.join(".hmcl/config/instance-game-settings.json"), r#"{"runningDirectory":"custom"}"#)?;
+        assert_eq!(configured_source(&root, &version, LauncherDirectoryType::Hmcl)?, Some(custom));
+        fs::write(version.join("modpack.cfg"), "{}")?;
+        assert_eq!(configured_source(&root, &version, LauncherDirectoryType::Hmcl)?, Some(version));
         Ok(())
     }
 
@@ -481,11 +581,12 @@ mod tests {
             source.clone(),
             LauncherDirectoryType::Pcl2,
             "isolated-pack".into(),
-            FolderLayout::Isolated,
+            Some(FolderLayout::Isolated),
+            None,
             instances.clone(),
             staging.clone(),
         ).await?;
-        assert_eq!(spec.game_version, "26.2");
+        assert_eq!(spec.spec.game_version, "26.2");
         assert_eq!(fs::read(staging.join("mods/example.jar"))?, b"fixture");
         assert_eq!(fs::read(source.join("mods/example.jar"))?, b"fixture");
 
@@ -495,7 +596,8 @@ mod tests {
                 source.clone(),
                 LauncherDirectoryType::Pcl2,
                 "isolated-pack".into(),
-                layout,
+                Some(layout),
+                None,
                 instances,
                 staging.clone(),
             ).await;
@@ -503,6 +605,13 @@ mod tests {
             assert!(format!("{error:#}").contains("game data directory overlaps"));
             assert!(!staging.exists());
         }
+        let preview = inspect_content(source.clone(), LauncherDirectoryType::Pcl2, "isolated-pack".into(), Some(FolderLayout::Isolated)).await?;
+        fs::create_dir(source.join("PCL"))?;
+        fs::write(source.join("PCL/Setup.ini"), "VersionArgumentIndieV2:False")?;
+        let staging = root.join("changed-payload");
+        let result = prepare(source, LauncherDirectoryType::Pcl2, "isolated-pack".into(), Some(FolderLayout::Isolated), Some(preview.source_path), root.join("ACL/profiles"), staging.clone()).await;
+        assert!(format!("{:#}", result.err().context("changed game data directory was accepted")?).contains("source game data directory changed"));
+        assert!(!staging.exists());
         Ok(())
     }
 }

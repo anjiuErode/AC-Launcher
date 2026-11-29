@@ -120,21 +120,9 @@ async fn set_restart_after_pending_update(
 
 // if Tauri app is called with arguments, then those arguments will be treated as commands
 // ie: deep links or filepaths for .mrpacks
-/// 硬件加速配置文件路径（与 Tauri 的 appConfigDir 保持一致）
+/// 硬件加速配置文件路径
 fn gpu_config_path(identifier: &str) -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "windows")]
-    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
-    #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(|home| std::path::PathBuf::from(home).join("Library/Application Support"));
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
-        });
-
-    base.map(|dir| dir.join(identifier).join("gpu.json"))
+    app_config_dir_for(identifier).map(|dir| dir.join("gpu.json"))
 }
 
 fn read_hardware_acceleration(identifier: &str) -> bool {
@@ -194,6 +182,10 @@ fn set_hardware_acceleration(app: tauri::AppHandle, enabled: bool) -> Result<(),
 // ============ 网络代理设置 ============
 
 fn app_config_dir_for(identifier: &str) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    if let Some(directory) = DirectoryInfo::windows_shell_settings_dir(identifier) {
+        return Some(directory);
+    }
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
     #[cfg(target_os = "macos")]
@@ -391,11 +383,12 @@ fn guild_set_presence_state(
 /// 下载公会整合包到本地并校验（P4-2）
 #[tauri::command]
 async fn guild_download_pack(
+    app: tauri::AppHandle,
     url: String,
     sha256: String,
     filename: String,
 ) -> Result<guild::GuildPackFile, guild::GuildApiError> {
-    guild::download_pack(&url, &sha256, &filename).await
+    guild::download_pack(&app.config().identifier, &url, &sha256, &filename).await
 }
 
 /// 探测公会整合包的格式与内嵌版本信息（P4-2）
@@ -497,6 +490,48 @@ async fn test_network(
 }
 
 fn main() {
+    let tauri_context = tauri::generate_context!();
+    #[cfg(windows)]
+    let mut tauri_context = tauri_context;
+    #[cfg(windows)]
+    let install_data = match DirectoryInfo::prepare_windows_settings_dir(
+        &tauri_context.config().identifier,
+    ) {
+        Ok(directory) => directory,
+        Err(error) => {
+            let _ = DialogBuilder::message()
+                .set_level(MessageLevel::Error)
+                .set_title("ACL 数据目录不可用")
+                .set_text(format!("无法读取或创建 ACL 数据目录。\n\n{error}"))
+                .alert()
+                .show();
+            return;
+        }
+    };
+    #[cfg(windows)]
+    let main_window_config = install_data.as_ref().and_then(|directory| {
+        let config = tauri_context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|config| config.label == "main")?;
+        config.create = false;
+        Some((config.clone(), directory.join("WebView2")))
+    });
+    #[cfg(windows)]
+    let window_state_filename = install_data.map_or_else(
+        || "app-window-state.json".to_owned(),
+        |directory| {
+            directory.join("app-window-state.json").to_string_lossy().into_owned()
+        },
+    );
+    #[cfg(not(windows))]
+    let window_state_filename = "app-window-state.json";
+
+    let identifier = &tauri_context.config().identifier;
+    apply_hardware_acceleration(identifier);
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -525,16 +560,12 @@ fn main() {
 
     */
 
-    let tauri_context = tauri::generate_context!();
-
-    apply_hardware_acceleration(&tauri_context.config().identifier);
-
-    let _log_guard = theseus::start_logger(&tauri_context.config().identifier);
+    let _log_guard = theseus::start_logger(identifier);
 
     tracing::info!("Initialized tracing subscriber. Loading Modrinth App!");
 
     // 代理配置必须在任何 HTTP 客户端首次构建前注入
-    let proxy_config = read_proxy_config(&tauri_context.config().identifier)
+    let proxy_config = read_proxy_config(identifier)
         .unwrap_or_default()
         .normalized()
         .unwrap_or(DIRECT_PROXY_CONFIG);
@@ -664,13 +695,20 @@ fn main() {
     builder = builder
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_filename("app-window-state.json")
+                .with_filename(window_state_filename)
                 .with_denylist(&["signin"])
                 // Restoring VISIBLE would override the hidden startup window.
                 .with_state_flags(window_state_flags)
                 .build(),
         )
-        .setup(|app| {
+        .setup(move |app| {
+            #[cfg(windows)]
+            if let Some((config, data_directory)) = main_window_config {
+                tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+                    .data_directory(data_directory)
+                    .build()?;
+            }
+
             #[cfg(windows)]
             auth_card_drop::install(app.handle());
 
@@ -814,7 +852,7 @@ fn main() {
             initialize_state,
             is_dev,
             are_updates_enabled,
-            acl_hotfix::check_acl_hotfix,
+            acl_hotfix::check_acl_updates,
             get_update_size,
             enqueue_update_for_installation,
             remove_enqueued_update,

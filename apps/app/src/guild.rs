@@ -935,6 +935,7 @@ fn detect_loader_from_libraries(value: &serde_json::Value) -> Option<(&'static s
 
 /// 下载整合包，校验完成后原子保存，失败时清理临时文件。
 pub async fn download_pack(
+	identifier: &str,
 	url: &str,
 	sha256: &str,
 	filename: &str,
@@ -946,7 +947,10 @@ pub async fn download_pack(
 		return Err(api_error("bad_request", "整合包地址必须是 https 链接"));
 	}
 
-	let dir = std::env::temp_dir().join("acl-guild-packs");
+	let dir = theseus::data::DirectoryInfo::windows_shell_settings_dir(identifier)
+		.map(|directory| directory.join("caches"))
+		.unwrap_or_else(std::env::temp_dir)
+		.join("acl-guild-packs");
 	tokio::fs::create_dir_all(&dir)
 		.await
 		.map_err(|err| api_error("io", format!("无法创建临时目录：{err}")))?;

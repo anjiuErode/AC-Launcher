@@ -358,7 +358,9 @@ impl State {
             content_store::ContentStore::lock_process(&settings_dir).await?;
         let pool = db::connect(&app_identifier).await?;
 
-        legacy_converter::migrate_legacy_data(&pool).await?;
+        if DirectoryInfo::windows_shell_settings_dir(&app_identifier).is_none() {
+            legacy_converter::migrate_legacy_data(&pool).await?;
+        }
 
         tracing::info!("Fetching app settings");
         let mut settings = Settings::get(&pool).await?;

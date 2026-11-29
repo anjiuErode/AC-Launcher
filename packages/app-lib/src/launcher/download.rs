@@ -30,6 +30,8 @@ use minecraft_meta_manifest::{
 use reqwest::Method;
 use std::{
     future::Future,
+    io::{ErrorKind as IoErrorKind, Write},
+    path::PathBuf,
     pin::Pin,
     sync::{
         Arc,
@@ -268,6 +270,23 @@ pub(super) fn missing_runtime_file(
     Ok(None)
 }
 
+pub(super) fn missing_local_assets_file(
+    st: &State,
+    version: &GameVersionInfo,
+) -> Option<PathBuf> {
+    let path = st.directories.assets_index_dir().join(format!("{}.json", version.asset_index.id));
+    let Ok(file) = std::fs::File::open(&path) else {
+        return Some(path);
+    };
+    let Ok(index) = serde_json::from_reader::<_, AssetsIndex>(std::io::BufReader::new(file)) else {
+        return Some(path);
+    };
+    index.objects.values().find_map(|asset| {
+        let path = st.directories.object_dir(&asset.hash.to_string());
+        (!path.is_file()).then_some(path)
+    })
+}
+
 fn missing_client_bytes(
     st: &State,
     version: &GameVersionInfo,
@@ -414,9 +433,15 @@ fn missing_initial_minecraft_bytes(
     java_arch: &str,
     force: bool,
     minecraft_updated: bool,
+    external_assets: bool,
 ) -> crate::Result<u64> {
+    let missing_index_bytes = if external_assets {
+        0
+    } else {
+        missing_assets_index_bytes(st, version, force)
+    };
     Ok(missing_client_bytes(st, version, force)?
-        + missing_assets_index_bytes(st, version, force)
+        + missing_index_bytes
         + missing_log_config_bytes(st, version, force)
         + missing_library_bytes(
             st,
@@ -428,7 +453,8 @@ fn missing_initial_minecraft_bytes(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn download_minecraft<'a>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn download_minecraft<'a>(
     st: &'a State,
     version: &'a GameVersionInfo,
     loading_bar: Option<&'a LoadingBarId>,
@@ -437,6 +463,7 @@ pub fn download_minecraft<'a>(
     minecraft_updated: bool,
     reporter: Option<InstallProgressReporter>,
     phase_details: InstallPhaseDetails,
+    external_assets: Option<Vec<u8>>,
 ) -> impl Future<Output = crate::Result<()>> + Send + 'a {
     Box::pin(download_minecraft_inner(
         st,
@@ -447,10 +474,12 @@ pub fn download_minecraft<'a>(
         minecraft_updated,
         reporter,
         phase_details,
+        external_assets,
     ))
 }
 
-#[tracing::instrument(skip(st, version, reporter))]
+#[tracing::instrument(skip(st, version, reporter, external_assets))]
+#[allow(clippy::too_many_arguments)]
 async fn download_minecraft_inner(
     st: &State,
     version: &GameVersionInfo,
@@ -460,6 +489,7 @@ async fn download_minecraft_inner(
     minecraft_updated: bool,
     reporter: Option<InstallProgressReporter>,
     phase_details: InstallPhaseDetails,
+    external_assets: Option<Vec<u8>>,
 ) -> crate::Result<()> {
     tracing::info!("Downloading Minecraft version {}", version.id);
     let progress = if let Some(reporter) = reporter {
@@ -473,6 +503,7 @@ async fn download_minecraft_inner(
                     java_arch,
                     force,
                     minecraft_updated,
+                    external_assets.is_some(),
                 )?,
             )
             .await?,
@@ -482,21 +513,26 @@ async fn download_minecraft_inner(
     };
 
     // 5
-    let assets_index = download_assets_index(
-        st,
-        version,
-        loading_bar,
-        force,
-        progress.clone(),
-    )
-    .await
-    .context("downloading assets index")?;
-    if let Some(progress) = &progress {
+    let assets_index = if let Some(index_bytes) = external_assets {
+        let path = st.directories.assets_index_dir().join(format!("{}.json", version.asset_index.id));
+        cache_shared_asset_index(path, index_bytes).await?;
+        if let Some(loading_bar) = loading_bar {
+            emit_loading(loading_bar, 5.0, None)?;
+        }
+        None
+    } else {
+        Some(
+            download_assets_index(st, version, loading_bar, force, progress.clone())
+                .await
+                .context("downloading assets index")?,
+        )
+    };
+    if let (Some(progress), Some(assets_index)) = (&progress, &assets_index) {
         progress
             .add_total(missing_asset_bytes(
                 st,
                 version.assets == "legacy",
-                &assets_index,
+                assets_index,
                 force,
             ))
             .await?;
@@ -512,7 +548,17 @@ async fn download_minecraft_inner(
         // Total loading sums to 90/60
         download_client(st, version, loading_bar, force, progress.clone()), // 9
         download_log_config(st, version, loading_bar, force, progress.clone()),
-        download_assets(st, version.assets == "legacy", &assets_index, loading_bar, amount, force, progress.clone()), // 40
+        async {
+            if let Some(assets_index) = &assets_index {
+                download_assets(
+                    st, version.assets == "legacy", assets_index,
+                    loading_bar, amount, force, progress.clone(),
+                ).await?;
+            } else if let Some(loading_bar) = loading_bar {
+                emit_loading(loading_bar, amount, None)?;
+            }
+            Ok::<_, crate::Error>(())
+        }, // 40
         download_libraries(st, version.libraries.as_slice(), &version.id, loading_bar, amount, java_arch, force, minecraft_updated, progress.clone()) // 40
     };
     client.context("downloading client")?;
@@ -521,6 +567,25 @@ async fn download_minecraft_inner(
     libraries.context("downloading libraries")?;
 
     tracing::info!("Done downloading Minecraft!");
+    Ok(())
+}
+
+async fn cache_shared_asset_index(path: PathBuf, bytes: Vec<u8>) -> crate::Result<()> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        if path.is_file() {
+            return Ok(());
+        }
+        let parent = path.parent().context("Missing assets index parent directory")?;
+        std::fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(&bytes)?;
+        match temporary.persist_noclobber(&path) {
+            Ok(_) => Ok(()),
+            Err(error) if error.error.kind() == IoErrorKind::AlreadyExists && path.is_file() => Ok(()),
+            Err(error) => Err(error.error.into()),
+        }
+    })
+    .await??;
     Ok(())
 }
 

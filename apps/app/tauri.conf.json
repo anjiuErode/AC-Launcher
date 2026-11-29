@@ -21,6 +21,10 @@
 		"windows": {
 			"nsis": {
 				"installMode": "currentUser",
+				"languages": ["SimpChinese"],
+				"installerIcon": "./icons/icon.ico",
+				"headerImage": "./nsis/installer-header.bmp",
+				"sidebarImage": "./nsis/installer-sidebar.bmp",
 				"installerHooks": "./nsis/hooks.nsi"
 			}
 		},

@@ -4,7 +4,7 @@ import { getVersion } from '@tauri-apps/api/app'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-import { aclHotfixState, checkAclHotfix } from '@/providers/acl-hotfix'
+import { aclHotfixState } from '@/providers/acl-hotfix'
 import {
 	appUpdateState,
 	checkForAppUpdate,
@@ -182,7 +182,9 @@ const hotfixStatus = computed(() => {
 		case 'unsupported':
 			return formatMessage(messages.hotfixUnsupported)
 		default:
-			return null
+			return capabilityResolved.value && !updatesEnabled.value
+				? formatMessage(messages.hotfixUnsupported)
+				: null
 	}
 })
 
@@ -347,9 +349,13 @@ async function openHotfix() {
 			<div class="flex flex-wrap items-center gap-3">
 				<Button
 					:disabled="
-						aclHotfixState.status === 'checking' || aclHotfixState.status === 'unsupported'
+						!updatesEnabled ||
+						checking ||
+						downloading ||
+						aclHotfixState.status === 'checking' ||
+						aclHotfixState.status === 'unsupported'
 					"
-					@click="checkAclHotfix"
+					@click="checkNow"
 				>
 					{{ formatMessage(messages.checkHotfix) }}
 				</Button>

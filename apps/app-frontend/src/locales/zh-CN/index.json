@@ -87,7 +87,7 @@
 		"message": "已安装到 {path}"
 	},
 	"app.external-import.launcher-description": {
-		"message": "选择启动器目录、.minecraft 目录或版本目录。ACL 会把选中的游戏数据复制到新实例。"
+		"message": "选择启动器目录、.minecraft 目录或版本目录。ACL 会复制存档和设置，并在可用时直接复用通过校验的 Minecraft 资源。"
 	},
 	"app.external-import.launcher": {
 		"message": "来源启动器"
@@ -112,6 +112,9 @@
 	},
 	"app.external-import.isolated": {
 		"message": "独立版本目录"
+	},
+	"app.external-import.custom": {
+		"message": "自定义游戏目录"
 	},
 	"app.external-import.layout-hint": {
 		"message": "请确认该版本的存档和模组实际存放的位置。部分启动器会使用全局隔离设置。"

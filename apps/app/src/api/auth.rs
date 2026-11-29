@@ -46,7 +46,7 @@ pub async fn login<R: Runtime>(
         window.close()?;
     }
 
-    let window = tauri::WebviewWindowBuilder::new(
+    let builder = tauri::WebviewWindowBuilder::new(
         &app,
         "signin",
         tauri::WebviewUrl::External(
@@ -60,8 +60,16 @@ pub async fn login<R: Runtime>(
     .min_inner_size(500.0, 500.0)
     .inner_size(1000.0, 700.0)
     .focused(true)
-    .center()
-    .build()?;
+    .center();
+    #[cfg(windows)]
+    let builder = if let Some(directory) =
+        theseus::data::DirectoryInfo::windows_shell_settings_dir(&app.config().identifier)
+    {
+        builder.data_directory(directory.join("WebView2"))
+    } else {
+        builder
+    };
+    let window = builder.build()?;
 
     window.request_user_attention(Some(UserAttentionType::Critical))?;
 

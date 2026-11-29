@@ -23,7 +23,9 @@ pub enum ExternalImportSource {
         path: PathBuf,
         launcher: LauncherDirectoryType,
         version_id: String,
-        layout: FolderLayout,
+        layout: Option<FolderLayout>,
+        #[serde(default)]
+        expected_source_path: Option<PathBuf>,
     },
     CurseForgeArchive {
         path: PathBuf,
@@ -45,13 +47,18 @@ pub struct InstanceSpec {
     pub loader_version: Option<String>,
 }
 
+pub(crate) struct PreparedExternalImport {
+    pub(crate) spec: InstanceSpec,
+    pub(crate) assets: Option<PathBuf>,
+}
+
 pub(crate) fn prepare(
     source: ExternalImportSource,
     instances: PathBuf,
     staging: PathBuf,
     reporter: InstallProgressReporter,
     details: InstallPhaseDetails,
-) -> impl Future<Output = crate::Result<InstanceSpec>> + Send {
+) -> impl Future<Output = crate::Result<PreparedExternalImport>> + Send {
     Box::pin(async move {
         match source {
             ExternalImportSource::LauncherDirectory {
@@ -59,16 +66,18 @@ pub(crate) fn prepare(
                 launcher,
                 version_id,
                 layout,
+                expected_source_path,
             } => {
-                launcher_directory::prepare(
-                    path, launcher, version_id, layout, instances,
+                let prepared = launcher_directory::prepare(
+                    path, launcher, version_id, layout, expected_source_path, instances,
                     staging.join("payload"),
-                ).await
+                ).await?;
+                Ok(PreparedExternalImport { spec: prepared.spec, assets: prepared.assets })
             }
             ExternalImportSource::CurseForgeArchive { path, manual } => {
                 curseforge_archive::prepare(
                     Some(path), None, manual, staging, reporter, details,
-                ).await
+                ).await.map(|spec| PreparedExternalImport { spec, assets: None })
             }
             ExternalImportSource::CurseForgeOnline {
                 project_id,
@@ -78,7 +87,7 @@ pub(crate) fn prepare(
                 curseforge_archive::prepare(
                     None, Some((project_id, file_id)), manual, staging,
                     reporter, details,
-                ).await
+                ).await.map(|spec| PreparedExternalImport { spec, assets: None })
             }
         }
     })

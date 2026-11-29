@@ -2,40 +2,62 @@ use serde::Serialize;
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
-pub enum HotfixCheck {
-    Unsupported,
+enum HotfixCheck {
     #[cfg(all(feature = "updater", windows, target_arch = "x86_64"))]
     Unavailable,
+    #[cfg(all(feature = "updater", windows, target_arch = "x86_64"))]
+    Failed,
     #[cfg(all(feature = "updater", windows, target_arch = "x86_64"))]
     Available { hotfix: windows::Hotfix },
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AclUpdateCheck {
+    hotfix: HotfixCheck,
+    update: Option<SelectedUpdate>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectedUpdate {
+    rid: tauri::ResourceId,
+    version: String,
+    current_version: String,
+    release_url: Option<String>,
+}
+
 #[tauri::command]
-pub async fn check_acl_hotfix(app: tauri::AppHandle) -> crate::api::Result<HotfixCheck> {
+pub async fn check_acl_updates(
+    webview: tauri::Webview,
+) -> crate::api::Result<Option<AclUpdateCheck>> {
     #[cfg(all(feature = "updater", windows, target_arch = "x86_64"))]
     if crate::are_updates_enabled() {
-        return windows::check(app).await;
+        return Ok(Some(windows::check(webview).await?));
     }
 
     #[cfg(not(all(feature = "updater", windows, target_arch = "x86_64")))]
-    let _ = app;
+    let _ = webview;
 
-    Ok(HotfixCheck::Unsupported)
+    Ok(None)
 }
 
 #[cfg(all(feature = "updater", windows, target_arch = "x86_64"))]
 mod windows {
-    use super::HotfixCheck;
+    use super::{AclUpdateCheck, HotfixCheck, SelectedUpdate};
     use anyhow::{Context, Result, anyhow, ensure};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use minisign_verify::{PublicKey, Signature};
     use semver::Version;
     use serde::{Deserialize, Serialize};
+    use std::path::Path;
     use std::time::Duration;
+    use tauri::{Manager, Webview};
     use tauri_plugin_updater::{Config, Update, UpdaterExt};
     use theseus::ProxyMode;
     use url::Url;
+    use winreg::{RegKey, enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WOW64_64KEY}};
 
     const OFFICIAL_REPOSITORY: &str = "https://github.com/anjiuErode/AC-Launcher";
     const HOTFIX_FEED: &str =
@@ -105,32 +127,30 @@ mod windows {
         Ok(())
     }
 
-    fn inspect_update(current: &Version, update: Update, key: &str) -> Result<HotfixCheck> {
-        let manifest: HotfixManifest = serde_json::from_value(update.raw_json)
+    fn inspect_update(current: &Version, update: &Update, key: &str) -> Result<Option<Hotfix>> {
+        let manifest = HotfixManifest::deserialize(&update.raw_json)
             .context("Invalid hotfix manifest")?;
         let applicable = manifest.check(current, &update.download_url)?;
         if !applicable {
-            return Ok(HotfixCheck::Unavailable);
+            return Ok(None);
         }
         signature_matches_update_key(&update.signature, key)
             .context("Invalid hotfix installer signature metadata")?;
 
-        Ok(HotfixCheck::Available {
-            hotfix: Hotfix {
-                release_url: format!(
-                    "{OFFICIAL_REPOSITORY}/releases/tag/hotfix-v{}",
-                    manifest.version
-                ),
-                version: manifest.version,
-                base_version: manifest.base_version,
-                notes: update.body,
-            },
-        })
+        Ok(Some(Hotfix {
+            release_url: format!(
+                "{OFFICIAL_REPOSITORY}/releases/tag/hotfix-v{}",
+                manifest.version
+            ),
+            version: manifest.version,
+            base_version: manifest.base_version,
+            notes: update.body.clone(),
+        }))
     }
 
-    pub async fn check(app: tauri::AppHandle) -> crate::api::Result<HotfixCheck> {
+    async fn check_hotfix(webview: &Webview) -> Result<Option<(Update, Hotfix)>> {
         let config: Config = serde_json::from_value(
-            app.config()
+            webview.config()
                 .plugins
                 .0
                 .get("updater")
@@ -139,7 +159,7 @@ mod windows {
         )
         .context("Invalid updater configuration")?;
         let proxy = theseus::http_proxy_config();
-        let mut updater = app
+        let mut updater = webview
             .updater_builder()
             .endpoints(vec![HOTFIX_FEED.parse()?])?
             .target("windows-x86_64")
@@ -170,9 +190,70 @@ mod windows {
             .await
             .map_err(|_| anyhow!("Could not load the hotfix release manifest"))?;
         let Some(update) = update else {
-            return Ok(HotfixCheck::Unavailable);
+            return Ok(None);
         };
-        Ok(inspect_update(&app.package_info().version, update, &config.pubkey)?)
+        let hotfix = inspect_update(&webview.package_info().version, &update, &config.pubkey)?;
+        Ok(hotfix.map(|hotfix| (update, hotfix)))
+    }
+
+    async fn check_stable(webview: &Webview) -> tauri_plugin_updater::Result<Option<Update>> {
+        webview.updater_builder().timeout(Duration::from_secs(15)).build()?.check().await
+    }
+
+    fn prefer_hotfix(stable: Option<&str>, hotfix: &str) -> bool {
+        stable.is_none_or(|stable| {
+            match (Version::parse(stable), Version::parse(hotfix)) {
+                (Ok(stable), Ok(hotfix)) => hotfix.cmp_precedence(&stable).is_gt(),
+                _ => false,
+            }
+        })
+    }
+
+    fn is_registered_installation() -> std::io::Result<bool> {
+        let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ACL",
+            KEY_READ | KEY_WOW64_64KEY,
+        )?;
+        let location: String = key.get_value("InstallLocation")?;
+        let directory = Path::new(location.trim().trim_matches('"'));
+        if !directory.is_absolute() || !directory.join("uninstall.exe").is_file() {
+            return Ok(false);
+        }
+        let registered = directory.join("ACL.exe").canonicalize()?;
+        let running = std::env::current_exe()?.canonicalize()?;
+        Ok(running == registered)
+    }
+
+    pub(super) async fn check(webview: Webview) -> crate::api::Result<AclUpdateCheck> {
+        let (stable, hotfix) = tokio::join!(check_stable(&webview), check_hotfix(&webview));
+        let stable_version = stable.as_ref().ok().and_then(Option::as_ref)
+            .map(|update| update.version.as_str());
+        let (hotfix, candidate) = match hotfix {
+            Ok(Some((update, hotfix))) => {
+                // NSIS /UPDATE targets the registered installation. A portable copy
+                // can discover the hotfix and open the release page for manual use.
+                let candidate = (prefer_hotfix(stable_version, &update.version)
+                    && is_registered_installation().unwrap_or(false))
+                    .then(|| (update, Some(hotfix.release_url.clone())));
+                (HotfixCheck::Available { hotfix }, candidate)
+            }
+            Ok(None) => (HotfixCheck::Unavailable, None),
+            Err(error) => {
+                tracing::debug!(%error, "Could not check the ACL hotfix feed");
+                (HotfixCheck::Failed, None)
+            }
+        };
+        let candidate = match candidate {
+            Some(candidate) => Some(candidate),
+            None => stable?.map(|update| (update, None)),
+        };
+        let update = candidate.map(|(update, release_url)| SelectedUpdate {
+            version: update.version.clone(),
+            current_version: update.current_version.clone(),
+            rid: webview.resources_table().add(update),
+            release_url,
+        });
+        Ok(AclUpdateCheck { hotfix, update })
     }
 
     #[cfg(test)]
@@ -191,6 +272,17 @@ mod windows {
             format!("{OFFICIAL_REPOSITORY}/releases/download/hotfix-v{version}/ACL_{version}_x64-setup.exe")
                 .parse()
                 .unwrap()
+        }
+
+        #[test]
+        fn an_available_hotfix_competes_with_stable_without_replacing_a_newer_release() {
+            let hotfix = "1.0.1-hotfix.2";
+            assert!(prefer_hotfix(None, hotfix));
+            assert!(prefer_hotfix(Some("1.0.0"), hotfix));
+            assert!(prefer_hotfix(Some("1.0.1-hotfix.1"), hotfix));
+            assert!(!prefer_hotfix(Some(hotfix), hotfix));
+            assert!(!prefer_hotfix(Some("1.0.1"), hotfix));
+            assert!(!prefer_hotfix(Some("1.1.0"), hotfix));
         }
 
         #[test]

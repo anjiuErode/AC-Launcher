@@ -68,6 +68,7 @@ tauri-plugin-updater = { workspace = true, optional = true }
 [target."cfg(windows)".dependencies]
 semver = "1"
 windows-core = { workspace = true }
+winreg = { workspace = true }
 
 [target."cfg(windows)".dependencies.windows]
 workspace = true

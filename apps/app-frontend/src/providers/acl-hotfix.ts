@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core'
 import { readonly, ref } from 'vue'
 
+import type { AppUpdate } from './app-update'
+
 interface AclHotfix {
 	version: string
 	baseVersion: string
@@ -9,27 +11,26 @@ interface AclHotfix {
 }
 
 type HotfixCheckResult =
-	| { status: 'unsupported' | 'unavailable' }
+	| { status: 'unsupported' | 'unavailable' | 'failed' }
 	| { status: 'available'; hotfix: AclHotfix }
 
-const state = ref<HotfixCheckResult | { status: 'idle' | 'checking' | 'failed' }>({ status: 'idle' })
-let inFlight: Promise<void> | null = null
+interface AclUpdateCheck {
+	hotfix: HotfixCheckResult
+	update: AppUpdate | null
+}
+
+const state = ref<HotfixCheckResult | { status: 'idle' | 'checking' }>({ status: 'idle' })
 
 export const aclHotfixState = readonly(state)
 
-export function checkAclHotfix(): Promise<void> {
-	if (inFlight) return inFlight
-
+export async function checkAclUpdates(): Promise<AclUpdateCheck | null> {
 	state.value = { status: 'checking' }
-	inFlight = invoke<HotfixCheckResult>('check_acl_hotfix')
-		.then((result) => {
-			state.value = result
-		})
-		.catch(() => {
-			state.value = { status: 'failed' }
-		})
-		.finally(() => {
-			inFlight = null
-		})
-	return inFlight
+	try {
+		const result = await invoke<AclUpdateCheck | null>('check_acl_updates')
+		state.value = result?.hotfix ?? { status: 'unsupported' }
+		return result
+	} catch (error) {
+		state.value = { status: 'failed' }
+		throw error
+	}
 }

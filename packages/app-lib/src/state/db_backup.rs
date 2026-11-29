@@ -8,6 +8,7 @@ const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) async fn maybe_backup_existing_app_db(
     db_path: &Path,
+    app_identifier: &str,
 ) -> crate::Result<()> {
     if !db_path.try_exists()? {
         tracing::debug!(
@@ -67,7 +68,7 @@ pub(crate) async fn maybe_backup_existing_app_db(
     }
 
     let stored_version = stored_version.as_deref().unwrap_or("unknown");
-    let backup_dir = match app_db_backup_dir() {
+    let backup_dir = match app_db_backup_dir(app_identifier) {
         Ok(path) => path,
         Err(err) => {
             tracing::error!(
@@ -170,9 +171,14 @@ async fn open_read_only_db(db_path: &Path) -> crate::Result<SqliteConnection> {
     Ok(conn_options.connect().await?)
 }
 
-pub fn app_db_backup_dir() -> crate::Result<PathBuf> {
+pub fn app_db_backup_dir(app_identifier: &str) -> crate::Result<PathBuf> {
     if let Some(path) = std::env::var_os("THESEUS_DB_BACKUP_DIR") {
         return Ok(PathBuf::from(path));
+    }
+    if let Some(directory) =
+        super::DirectoryInfo::windows_shell_settings_dir(app_identifier)
+    {
+        return Ok(directory.join("backups").join("app-db"));
     }
 
     let base = dirs::data_local_dir().or_else(dirs::data_dir).ok_or(

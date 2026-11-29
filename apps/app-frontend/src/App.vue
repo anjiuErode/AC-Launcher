@@ -139,7 +139,7 @@ import {
 	screenshotKeys,
 } from '@/pages/instance/query-options'
 import { createAppClient } from '@/platform/modrinth-client'
-import { checkAclHotfix } from '@/providers/acl-hotfix'
+import { checkAclUpdates } from '@/providers/acl-hotfix'
 import {
 	appUpdateState,
 	downloadAvailableAppUpdate,
@@ -459,7 +459,6 @@ watch(
 
 
 let unlistenEditMenu
-let hotfixCheckInterval
 
 function handleEditMenuAction(action) {
 	const event = new CustomEvent(`edit-menu:${action}`, { cancelable: true })
@@ -467,9 +466,6 @@ function handleEditMenuAction(action) {
 }
 
 onMounted(async () => {
-	void checkAclHotfix()
-	hotfixCheckInterval = setInterval(checkAclHotfix, 5 * 60 * 1000)
-
 	try {
 		const listeners = await Promise.all([
 			listen('edit-menu://undo', () => handleEditMenuAction('undo')),
@@ -489,7 +485,6 @@ onMounted(async () => {
 })
 
 onUnmounted(async () => {
-	clearInterval(hotfixCheckInterval)
 	document.querySelector('body').removeEventListener('click', handleClick)
 	document.querySelector('body').removeEventListener('auxclick', handleAuxClick)
 	document.querySelector('body').removeEventListener('contextmenu', handleContextMenu)
@@ -1448,73 +1443,57 @@ async function closeUpdateResource(rid) {
 	}
 }
 
-/** 释放被新结果替换掉的旧句柄；已进入下载/已完成的不关，否则会打断安装 */
-async function releaseUpdateResource(rid) {
-	if (typeof rid !== 'number') return
-	if (downloading.value || finishedDownloading.value) return
-	await closeUpdateResource(rid)
-}
+let updateCheckInFlight = null
+let autoDownloadRequested = false
 
-/**
- * 探测更新的共享入口。
- * 自动检查（启动 / 5 分钟轮询）与「关于」页的手动检查都走这里，
- * 同一时刻只会有一次 plugin:updater|check 在飞。
- */
-let updateProbeInFlight = null
-function probeUpdate() {
-	if (updateProbeInFlight) return updateProbeInFlight
-	updateProbeInFlight = invoke('plugin:updater|check').finally(() => {
-		updateProbeInFlight = null
+function runUpdateCheck({ autoDownload } = { autoDownload: true }) {
+	autoDownloadRequested ||= autoDownload
+	updateCheckInFlight ??= checkAndApplyUpdate().finally(() => {
+		updateCheckInFlight = null
+		autoDownloadRequested = false
 	})
-	return updateProbeInFlight
+	return updateCheckInFlight
 }
 
-/**
- * 单次检查。区别只在 autoDownload：手动检查不自动下载、不排弹窗。
- */
-async function runUpdateCheck({ autoDownload } = { autoDownload: true }) {
-	const update = await probeUpdate()
+async function checkAndApplyUpdate() {
+	const result = await checkAclUpdates()
+	const update = result === null ? await invoke('plugin:updater|check') : result.update
+	appUpdateState.checkError.value = null
+	const current = availableUpdate.value
+	if (current && (downloading.value || finishedDownloading.value || restarting.value)) {
+		await closeUpdateResource(update?.rid)
+		if (autoDownloadRequested && finishedDownloading.value) scheduleDelayedUpdatePopup()
+		return current
+	}
 	if (!update) {
 		console.log('No update available')
 		return null
 	}
 
-	if (update.version === availableUpdate.value?.version) {
-		console.log('Update is already known')
-		// 本次检查新建的句柄没被采用，立刻关掉，否则 5 分钟一轮会持续累积。
-		// 注意不能走 releaseUpdateResource：它在下载中会提前返回，
-		// 而这里要关的本来就不是正在使用的句柄。
-		if (update.rid !== availableUpdate.value?.rid) {
-			await closeUpdateResource(update.rid)
-		}
-		if (autoDownload) scheduleDelayedUpdatePopup()
-		return availableUpdate.value
-	}
-
-	await releaseUpdateResource(availableUpdate.value?.rid)
-
-	appUpdateDownload.progress.value = 0
-	finishedDownloading.value = false
-	downloading.value = false
-	updateSize.value = null
-	availableUpdate.value = update
-
-	console.log(`Update ${update.version} is available.`)
-
-	metered.value = await isNetworkMetered()
-	if (!metered.value && autoDownload) {
-		console.log('Starting download of update')
-		downloadUpdate(update)
+	if (current && update.version === current.version && update.releaseUrl === current.releaseUrl) {
+		await closeUpdateResource(update.rid)
 	} else {
-		if (autoDownload) {
-			console.log('Metered connection detected, not auto-downloading update.')
-		}
-		markAppUpdateActionable(update.version)
-		if (autoDownload) scheduleDelayedUpdatePopup()
+		appUpdateDownload.progress.value = 0
+		updateSize.value = null
+		availableUpdate.value = update
+		await closeUpdateResource(current?.rid)
+		console.log(`Update ${update.version} is available.`)
+		getUpdateSize(update.rid)
+			.then((size) => {
+				if (availableUpdate.value?.rid === update.rid) updateSize.value = size
+			})
+			.catch((error) => console.warn('Could not read update size:', error))
 	}
 
-	getUpdateSize(update.rid).then((size) => (updateSize.value = size))
-	return update
+	const selected = availableUpdate.value
+	metered.value = await isNetworkMetered()
+	if (!metered.value && autoDownloadRequested) {
+		void downloadUpdate(selected)
+	} else {
+		markAppUpdateActionable(selected.version)
+		if (autoDownloadRequested) scheduleDelayedUpdatePopup()
+	}
+	return selected
 }
 
 async function checkUpdates() {
@@ -1598,7 +1577,7 @@ async function downloadUpdate(versionToDownload) {
 		return
 	}
 
-	if (downloading.value || appUpdateDownload.progress.value !== 0) {
+	if (downloading.value || finishedDownloading.value || restarting.value) {
 		console.error(`Update ${versionToDownload.version} already downloading`)
 		return
 	}
@@ -1607,30 +1586,22 @@ async function downloadUpdate(versionToDownload) {
 	downloading.value = true
 
 	try {
-		enqueueUpdateForInstallation(versionToDownload.rid)
-			.then(() => {
-				downloading.value = false
-				finishedDownloading.value = true
-				unlistenUpdateDownload?.()
-				unlistenUpdateDownload = null
-				console.log('Finished downloading!')
-				markAppUpdateActionable(versionToDownload.version, 'downloaded')
-				scheduleDelayedUpdatePopup()
-			})
-			.catch((e) => {
-				downloading.value = false
-				appUpdateDownload.progress.value = 0
-				handleError(e)
-			})
 		unlistenUpdateDownload = await subscribeToDownloadProgress(
 			appEvents,
 			appUpdateDownload,
 			versionToDownload.version,
 		)
+		await enqueueUpdateForInstallation(versionToDownload.rid)
+		finishedDownloading.value = true
+		markAppUpdateActionable(versionToDownload.version, 'downloaded')
+		scheduleDelayedUpdatePopup()
 	} catch (e) {
-		downloading.value = false
 		appUpdateDownload.progress.value = 0
 		handleError(e)
+	} finally {
+		downloading.value = false
+		unlistenUpdateDownload?.()
+		unlistenUpdateDownload = null
 	}
 }
 
@@ -1653,7 +1624,8 @@ setAppUpdateActions({
 	check: () => runUpdateCheck({ autoDownload: false }),
 	download: downloadAvailableUpdate,
 	install: installUpdate,
-	changelog: () => openUrl('https://modrinth.com/news/changelog?filter=app'),
+	changelog: () =>
+		openUrl(availableUpdate.value?.releaseUrl ?? 'https://modrinth.com/news/changelog?filter=app'),
 })
 
 async function openModrinthProjectLinkInApp(parsed) {

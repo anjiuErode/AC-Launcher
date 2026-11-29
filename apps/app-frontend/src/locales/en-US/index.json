@@ -138,7 +138,7 @@
 		"message": "Installed to {path}"
 	},
 	"app.external-import.launcher-description": {
-		"message": "Select the launcher folder, .minecraft folder, or a version folder. ACL copies the selected game data into a new instance."
+		"message": "Select the launcher folder, .minecraft folder, or a version folder. ACL copies saves and settings into a new instance and reuses verified Minecraft assets when available."
 	},
 	"app.external-import.launcher": {
 		"message": "Source launcher"
@@ -163,6 +163,9 @@
 	},
 	"app.external-import.isolated": {
 		"message": "Isolated version folder"
+	},
+	"app.external-import.custom": {
+		"message": "Custom game folder"
 	},
 	"app.external-import.layout-hint": {
 		"message": "Confirm the folder that contains the saves and mods for this version. Some launchers use a global isolation setting."

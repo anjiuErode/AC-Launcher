@@ -1,7 +1,9 @@
 //! Theseus settings management interface
 
 use crate::ErrorKind;
+use crate::state::DirectoryInfo;
 use anyhow::bail;
+use std::path::Path;
 
 pub use crate::state::content_store::{StoreUsage, StoreVerification};
 pub use crate::{
@@ -83,13 +85,27 @@ pub async fn get() -> crate::Result<Settings> {
         settings.force_fullscreen = fullscreen;
         settings.update(&state.pool).await?;
     }
+    if settings.custom_dir.is_none()
+        && let Some(directory) = DirectoryInfo::install_local_settings_dir(
+            &state.directories.app_identifier,
+        )
+    {
+        settings.custom_dir = Some(directory.to_string_lossy().into_owned());
+    }
     Ok(settings)
 }
 
 /// Sets entire settings
 #[tracing::instrument]
-pub async fn set(settings: Settings) -> crate::Result<()> {
+pub async fn set(mut settings: Settings) -> crate::Result<()> {
     let state = State::get().await?;
+    if let Some(directory) = DirectoryInfo::install_local_settings_dir(
+        &state.directories.app_identifier,
+    ) && settings.custom_dir.as_deref().map(Path::new)
+        == Some(directory.as_path())
+    {
+        settings.custom_dir = None;
+    }
     let _guard = state.synced_options.lock().await;
     let current_settings = Settings::get(&state.pool).await?;
     let game_options_sync_enabled =
@@ -145,9 +161,13 @@ pub async fn cancel_directory_change(
     // failing, so fetching a DB connection pool from `State::get` is not reliable here
     let pool = crate::state::db::connect(app_identifier).await?;
     let mut settings = Settings::get(&pool).await?;
-    crate::state::move_app_directory::cancel_move(&pool).await?;
+    let install_local = DirectoryInfo::install_local_settings_dir(app_identifier);
+    crate::state::move_app_directory::cancel_move(&pool, install_local.as_deref())
+        .await?;
 
-    if let Some(prev_custom_dir) = settings.prev_custom_dir {
+    if install_local.is_some() {
+        settings.custom_dir.clone_from(&settings.prev_custom_dir);
+    } else if let Some(prev_custom_dir) = settings.prev_custom_dir {
         settings.prev_custom_dir = None;
         settings.custom_dir = Some(prev_custom_dir);
     }

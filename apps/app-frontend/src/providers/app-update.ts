@@ -8,6 +8,7 @@ export interface AppUpdate {
 	rid: number
 	version: string
 	currentVersion?: string
+	releaseUrl?: string | null
 }
 
 interface UpdatePromptState {

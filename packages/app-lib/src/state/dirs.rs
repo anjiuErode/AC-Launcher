@@ -1,5 +1,7 @@
 //! Theseus directory information
 pub(crate) mod move_app_directory;
+#[cfg(windows)]
+mod windows_settings_dir;
 use crate::event::emit::{emit_loading, init_loading};
 use crate::state::{Settings, State};
 use crate::util::fetch::IoSemaphore;
@@ -28,14 +30,61 @@ impl DirectoryInfo {
     }
 
     pub fn get_initial_settings_dir(&self) -> Option<PathBuf> {
-        Self::initial_settings_dir_path(&self.app_identifier)
+        Some(self.settings_dir.clone())
     }
 
     // Get the settings directory
     // init() is not needed for this function
     pub fn initial_settings_dir_path(app_identifier: &str) -> Option<PathBuf> {
+        #[cfg(windows)]
+        if app_identifier == windows_settings_dir::ACL_IDENTIFIER {
+            return windows_settings_dir::get().ok().map(|dir| dir.path.clone());
+        }
         Self::env_path("THESEUS_CONFIG_DIR")
             .or_else(|| Some(dirs::data_dir()?.join(app_identifier)))
+    }
+
+    /// Create the selected Windows ACL settings directory before the desktop UI starts.
+    #[cfg(windows)]
+    pub fn prepare_windows_settings_dir(
+        app_identifier: &str,
+    ) -> std::io::Result<Option<PathBuf>> {
+        if app_identifier != windows_settings_dir::ACL_IDENTIFIER {
+            return Ok(None);
+        }
+        let directory = windows_settings_dir::get()?;
+        std::fs::create_dir_all(&directory.path).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("{}: {error}", directory.path.display()),
+            )
+        })?;
+        Ok(Self::windows_shell_settings_dir(app_identifier))
+    }
+
+    /// Use the selected Windows configuration root for desktop components.
+    pub fn windows_shell_settings_dir(app_identifier: &str) -> Option<PathBuf> {
+        #[cfg(windows)]
+        if app_identifier == windows_settings_dir::ACL_IDENTIFIER {
+            let directory = windows_settings_dir::get().ok()?;
+            return (directory.layout != windows_settings_dir::SettingsLayout::Legacy)
+                .then(|| directory.path.clone());
+        }
+        let _ = app_identifier;
+        None
+    }
+
+    /// Get the executable-relative settings directory when that layout is active.
+    pub fn install_local_settings_dir(app_identifier: &str) -> Option<PathBuf> {
+        #[cfg(windows)]
+        if app_identifier == windows_settings_dir::ACL_IDENTIFIER {
+            let directory = windows_settings_dir::get().ok()?;
+            return (directory.layout
+                == windows_settings_dir::SettingsLayout::InstallLocal)
+                .then(|| directory.path.clone());
+        }
+        let _ = app_identifier;
+        None
     }
 
     /// Get all paths needed for Theseus to operate properly
@@ -240,7 +289,12 @@ impl DirectoryInfo {
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| initial.clone());
-        let previous = settings.prev_custom_dir.as_ref().map(PathBuf::from);
+        let install_local = Self::install_local_settings_dir(app_identifier);
+        let previous = settings
+            .prev_custom_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .or(install_local.clone());
         let previous_root = match &previous {
             Some(previous) => Some(fs::canonicalize(previous).await?),
             None => None,
@@ -302,7 +356,9 @@ impl DirectoryInfo {
             move_app_directory::resume_completed_move(&destination, pool)
                 .await?;
         }
-        settings.custom_dir = Some(destination.to_string_lossy().into_owned());
+        if install_local.is_none() {
+            settings.custom_dir = Some(destination.to_string_lossy().into_owned());
+        }
         settings.prev_custom_dir.clone_from(&settings.custom_dir);
         settings.update(pool).await?;
         if let Some(previous) = &previous

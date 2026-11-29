@@ -40,6 +40,7 @@ pub(crate) mod hooks;
 mod library;
 
 pub mod download;
+pub(crate) mod external_assets;
 pub(crate) mod profile;
 pub mod quick_play_version;
 
@@ -586,7 +587,6 @@ async fn install_minecraft_inner(
         java_version.upsert(&state.pool).await?;
     }
 
-    // Download minecraft (5-90)
     if let Some(reporter) = &reporter {
         reporter
             .update(
@@ -596,6 +596,16 @@ async fn install_minecraft_inner(
             )
             .await?;
     }
+    let external_assets =
+        match external_assets::source(&instance.id, &state.pool).await? {
+            Some(root) => external_assets::verify_source(
+                root,
+                &version_info,
+                &state.directories.config_dir,
+            )
+            .await,
+            None => None,
+        };
 	download::download_minecraft(
 		state,
 		&version_info,
@@ -605,6 +615,7 @@ async fn install_minecraft_inner(
 		minecraft_updated,
 		reporter.clone(),
 		phase_details.clone(),
+		external_assets.map(|assets| assets.index_bytes),
 	)
 	.await?;
 
@@ -1045,12 +1056,32 @@ pub(crate) async fn launch_minecraft(
         )));
     }
 
-    if let Some(path) = download::missing_runtime_file(
+    let external_assets_source =
+        external_assets::source(&instance.id, &state.pool).await?;
+    let mut external_assets_dir = match &external_assets_source {
+        Some(root) => external_assets::verify_source(
+            root.clone(),
+            &version_info,
+            &state.directories.config_dir,
+        )
+        .await
+        .map(|assets| assets.root),
+        None => None,
+    };
+    let missing_assets = || download::missing_local_assets_file(state, &version_info);
+    let mut missing = download::missing_runtime_file(
         state,
         &version_info,
         &java_version.architecture,
         minecraft_updated,
-    )? {
+    )?;
+    if missing.is_none()
+        && external_assets_source.is_some()
+        && external_assets_dir.is_none()
+    {
+        missing = missing_assets();
+    }
+    if let Some(path) = missing {
         tracing::info!(instance_id = %instance.id, path = %path.display(), "Restoring missing Minecraft runtime files before launch");
         drop(runtime_lease);
         let job = crate::install::install_existing_instance(
@@ -1069,9 +1100,26 @@ pub(crate) async fn launch_minecraft(
             .await
             .context("repairing missing runtime files")?;
         runtime_lease = state.content_store.runtime_cache_lock.read().await;
+        if let Some(root) = external_assets_source {
+            external_assets_dir = external_assets::verify_source(
+                root,
+                &version_info,
+                &state.directories.config_dir,
+            )
+            .await
+            .map(|assets| assets.root);
+            if external_assets_dir.is_none() && let Some(path) = missing_assets() {
+                bail!(ErrorKind::LauncherError(format!(
+                    "Minecraft assets changed during repair. Missing {}. Launch again to restore the local cache.",
+                    path.display()
+                )));
+            }
+        }
     }
     let _runtime_lease = runtime_lease;
 
+    let assets_dir =
+        external_assets_dir.unwrap_or_else(|| state.directories.assets_dir());
     let natives_dir = state.directories.version_natives_dir(&version_jar);
     if !natives_dir.exists() {
         io::create_dir_all(&natives_dir).await?;
@@ -1195,7 +1243,7 @@ pub(crate) async fn launch_minecraft(
                 &version.id,
                 &version_info.asset_index.id,
                 &instance_path,
-                &state.directories.assets_dir(),
+                dunce::simplified(&assets_dir),
                 &version.ty,
                 *resolution,
                 &java_version.architecture,

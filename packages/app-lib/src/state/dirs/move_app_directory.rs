@@ -541,14 +541,22 @@ pub(crate) async fn resume_completed_move(
     Ok(())
 }
 
-pub(crate) async fn cancel_move(pool: &SqlitePool) -> crate::Result<()> {
+pub(crate) async fn cancel_move(
+    pool: &SqlitePool,
+    install_local_default: Option<&Path>,
+) -> crate::Result<()> {
     if let Some(checkpoint) =
         content_store::setting(pool, "store_directory_move").await?
         && !checkpoint.is_empty()
     {
         let (from, to): (PathBuf, PathBuf) = serde_json::from_str(&checkpoint)?;
         let settings = crate::state::Settings::get(pool).await?;
-        let committed = match settings.prev_custom_dir.as_deref() {
+        let previous = settings
+            .prev_custom_dir
+            .as_deref()
+            .map(Path::new)
+            .or(install_local_default);
+        let committed = match previous {
             Some(previous) => fs::canonicalize(previous).await? == to,
             None => false,
         };

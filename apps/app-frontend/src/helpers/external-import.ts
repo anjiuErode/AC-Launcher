@@ -19,6 +19,7 @@ export interface LauncherVersionPreview {
 	spec: ImportSpec | null
 	error: string | null
 	suggestedLayout: FolderLayout | null
+	detectedLayout: FolderLayout | 'custom' | null
 }
 
 export interface LauncherContentPreview {
@@ -88,7 +89,8 @@ type ExternalImportSource =
 			path: string
 			launcher: DirectoryLauncher
 			versionId: string
-			layout: FolderLayout
+			layout: FolderLayout | null
+			expectedSourcePath: string
 	  }
 	| { type: 'curseForgeArchive'; path: string; manual: ManualFiles | null }
 	| { type: 'curseForgeOnline'; projectId: number; fileId: number; manual: ManualFiles | null }
@@ -100,9 +102,15 @@ export function inspectLauncherVersions(path: string, launcher: DirectoryLaunche
 	})
 }
 
-export function inspectLauncherContent(path: string, versionId: string, layout: FolderLayout) {
+export function inspectLauncherContent(
+	path: string,
+	launcher: DirectoryLauncher,
+	versionId: string,
+	layout: FolderLayout | null,
+) {
 	return invoke<LauncherContentPreview>('plugin:import|inspect_launcher_content', {
 		path,
+		launcher,
 		versionId,
 		layout,
 	})

@@ -36,10 +36,11 @@ pub async fn inspect_launcher_versions(
 #[tauri::command]
 pub async fn inspect_launcher_content(
     path: PathBuf,
+    launcher: launcher_directory::LauncherDirectoryType,
     version_id: String,
-    layout: launcher_directory::FolderLayout,
+    layout: Option<launcher_directory::FolderLayout>,
 ) -> Result<launcher_directory::LauncherContentPreview> {
-    Ok(launcher_directory::inspect_content(path, version_id, layout).await?)
+    Ok(launcher_directory::inspect_content(path, launcher, version_id, layout).await?)
 }
 
 #[tauri::command]

@@ -50,7 +50,7 @@ const messages = defineMessages({
 	launcherDescription: {
 		id: 'app.external-import.launcher-description',
 		defaultMessage:
-			'Select the launcher folder, .minecraft folder, or a version folder. ACL copies the selected game data into a new instance.',
+			'Select the launcher folder, .minecraft folder, or a version folder. ACL copies saves and settings into a new instance and reuses verified Minecraft assets when available.',
 	},
 	launcher: { id: 'app.external-import.launcher', defaultMessage: 'Source launcher' },
 	chooseDirectory: {
@@ -66,6 +66,7 @@ const messages = defineMessages({
 	},
 	shared: { id: 'app.external-import.shared', defaultMessage: 'Shared Minecraft folder' },
 	isolated: { id: 'app.external-import.isolated', defaultMessage: 'Isolated version folder' },
+	custom: { id: 'app.external-import.custom', defaultMessage: 'Custom game folder' },
 	layoutHint: {
 		id: 'app.external-import.layout-hint',
 		defaultMessage:
@@ -318,8 +319,14 @@ async function chooseVersion() {
 
 async function loadGameData() {
 	gameData.value = null
-	if (!selectedVersion.value?.spec || !layout.value) return
-	gameData.value = await inspectLauncherContent(launcherPath.value, version.value, layout.value)
+	if (!selectedVersion.value?.spec || (!selectedVersion.value.detectedLayout && !layout.value))
+		return
+	gameData.value = await inspectLauncherContent(
+		launcherPath.value,
+		launcher.value,
+		version.value,
+		layout.value || null,
+	)
 }
 
 async function chooseArchive() {
@@ -480,14 +487,15 @@ async function runImport(source: Parameters<typeof importExternalInstance>[0], t
 }
 
 function importLauncher() {
-	if (!selectedVersion.value?.spec || !gameData.value || !layout.value) return
+	if (!selectedVersion.value?.spec || !gameData.value) return
 	return runImport(
 		{
 			type: 'launcherDirectory',
 			path: launcherPath.value,
 			launcher: launcher.value,
 			versionId: version.value,
-			layout: layout.value,
+			layout: layout.value || null,
+			expectedSourcePath: gameData.value.sourcePath,
 		},
 		selectedVersion.value.spec.name,
 	)
@@ -596,7 +604,11 @@ watch(
 							})
 						}}
 					</p>
-					<label class="flex flex-col gap-1 text-sm font-semibold">
+					<p v-if="selectedVersion.detectedLayout" class="m-0 text-sm text-secondary">
+						{{ formatMessage(messages.layout) }} ·
+						{{ formatMessage(messages[selectedVersion.detectedLayout]) }}
+					</p>
+					<label v-else class="flex flex-col gap-1 text-sm font-semibold">
 						{{ formatMessage(messages.layout) }}
 						<select v-model="layout" class="picker" @change="run(loadGameData)">
 							<option disabled value="">{{ formatMessage(messages.selectLayout) }}</option>
@@ -604,7 +616,9 @@ watch(
 							<option value="isolated">{{ formatMessage(messages.isolated) }}</option>
 						</select>
 					</label>
-					<p class="m-0 text-sm text-secondary">{{ formatMessage(messages.layoutHint) }}</p>
+					<p v-if="!selectedVersion.detectedLayout" class="m-0 text-sm text-secondary">
+						{{ formatMessage(messages.layoutHint) }}
+					</p>
 				</template>
 				<div v-if="gameData" class="flex flex-col gap-2 rounded-xl bg-surface-3 p-3">
 					<strong>{{

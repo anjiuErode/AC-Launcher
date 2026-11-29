@@ -2202,11 +2202,12 @@ async fn run_external_import(
     tokio::fs::create_dir_all(staging.parent().context("Invalid install staging path")?).await?;
     tokio::fs::create_dir(&staging).await?;
 
-    let spec = crate::api::pack::import::external::prepare(
+    let prepared = crate::api::pack::import::external::prepare(
         source, state.directories.instances_dir(), staging.clone(),
         InstallProgressReporter::new(job_id, job_state.clone(), state.pool.clone()),
         details.clone(),
     ).await?;
+    let spec = prepared.spec;
     super::control::checkpoint(job_id).await?;
     crate::launcher::resolve_minecraft_manifest(&spec.game_version, state).await?;
     if let Some(version) = spec.loader_version.as_deref()
@@ -2233,6 +2234,9 @@ async fn run_external_import(
     let _target_guard = reserve_target(&job_state.target)?;
     lock_install_target(job_state, state).await?;
     emit_install_job(&record.snapshot()).await?;
+    if let Some(assets) = prepared.assets.as_deref() {
+        crate::launcher::external_assets::remember(&instance_id, assets, state).await?;
+    }
     crate::api::pack::import::finish_import(
         &instance_id, staging.join("payload"), state,
         InstallProgressReporter::new(job_id, job_state.clone(), state.pool.clone()), details,

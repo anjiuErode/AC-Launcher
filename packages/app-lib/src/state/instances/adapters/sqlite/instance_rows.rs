@@ -1567,6 +1567,8 @@ pub(crate) async fn delete_instance_by_id(
     instance_id: &str,
     pool: &SqlitePool,
 ) -> crate::Result<()> {
+    let mut tx = pool.begin().await?;
+    crate::launcher::external_assets::forget(instance_id, &mut tx).await?;
     sqlx::query!(
         "
 		DELETE FROM instances
@@ -1574,9 +1576,10 @@ pub(crate) async fn delete_instance_by_id(
 		",
         instance_id,
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(())
 }
 
