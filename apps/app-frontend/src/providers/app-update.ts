@@ -9,7 +9,10 @@ export interface AppUpdate {
 	version: string
 	currentVersion?: string
 	releaseUrl?: string | null
+	channel: AppUpdateChannel
 }
+
+export type AppUpdateChannel = 'stable' | 'hotfix'
 
 interface UpdatePromptState {
 	version: string
@@ -22,49 +25,52 @@ interface UpdatePromptState {
 export type AppUpdatePromptStage = 'available' | 'downloaded'
 
 interface AppUpdateActions {
-	/** 手动检查：只探测，不触发自动下载；返回发现的更新或 null */
-	check?: () => Promise<AppUpdate | null>
-	download?: () => Promise<void> | void
-	install?: () => Promise<void> | void
+	check?: (channel: AppUpdateChannel) => Promise<AppUpdate | null>
+	download?: (channel: AppUpdateChannel) => Promise<void> | void
+	install?: (channel: AppUpdateChannel) => Promise<void> | void
 	changelog?: () => Promise<void> | void
 }
 
-const progress = ref(0)
 const metered = ref(true)
-const finishedDownloading = ref(false)
-const downloading = ref(false)
-const restarting = ref(false)
-const availableUpdate = ref<AppUpdate | null>(null)
-const updateSize = ref<number | null>(null)
 // 未完成能力探测前一律视为不可用，避免按钮提前可点
 const updatesEnabled = ref(false)
-const checking = ref(false)
 /** 能力探测是否已完成；未完成时按钮应保持禁用并提示「检测中」 */
 const updatesCapabilityResolved = ref(false)
-/** 最近一次检查的失败原因，供界面展示；null 表示无错误 */
-const checkError = ref<string | null>(null)
+export const appUpdateTransferChannel = ref<AppUpdateChannel | null>(null)
+
+function createUpdateChannelState() {
+	const progress = ref(0)
+	const finishedDownloading = ref(false)
+	const downloading = ref(false)
+	const restarting = ref(false)
+	const availableUpdate = ref<AppUpdate | null>(null)
+	return {
+		progress,
+		metered,
+		finishedDownloading,
+		downloading,
+		restarting,
+		availableUpdate,
+		updateSize: ref<number | null>(null),
+		updatesEnabled,
+		checking: ref(false),
+		updatesCapabilityResolved,
+		checkError: ref<string | null>(null),
+		transferError: ref<string | null>(null),
+		downloadProgress: computed(() => progress.value),
+		downloadPercent: computed(() => Math.trunc(progress.value * 100)),
+		isVisible: computed(() => !!availableUpdate.value && !restarting.value && updatesEnabled.value),
+	}
+}
+
+export const appUpdateState = createUpdateChannelState()
+export const hotfixUpdateState = createUpdateChannelState()
+export const appUpdateChannels = { stable: appUpdateState, hotfix: hotfixUpdateState }
 
 let actions: AppUpdateActions = {}
 
 function getCurrentAppUpdatePromptStage(): AppUpdatePromptStage {
-	return finishedDownloading.value ? 'downloaded' : 'available'
-}
-
-export const appUpdateState = {
-	progress,
-	metered,
-	finishedDownloading,
-	downloading,
-	restarting,
-	availableUpdate,
-	updateSize,
-	updatesEnabled,
-	checking,
-	updatesCapabilityResolved,
-	checkError,
-	downloadProgress: computed(() => progress.value),
-	downloadPercent: computed(() => Math.trunc(progress.value * 100)),
-	isVisible: computed(() => !!availableUpdate.value && !restarting.value && updatesEnabled.value),
+	return appUpdateState.finishedDownloading.value ? 'downloaded' : 'available'
 }
 
 function readPromptState(): UpdatePromptState | null {
@@ -114,7 +120,7 @@ export function markAppUpdateActionable(
 }
 
 export function recordAppUpdateUserAction(
-	version = availableUpdate.value?.version,
+	version = appUpdateState.availableUpdate.value?.version,
 	stage: AppUpdatePromptStage = getCurrentAppUpdatePromptStage(),
 ): void {
 	if (!version) {
@@ -167,15 +173,12 @@ export function setAppUpdateActions(nextActions: AppUpdateActions): void {
 	actions = nextActions
 }
 
-/**
- * 手动触发一次检查（「关于」页用）。
- * 与启动时的自动检查共用同一状态与同一个下载任务，不会产生第二条下载链路。
- */
-export async function checkForAppUpdate(): Promise<AppUpdate | null> {
+export async function checkForAppUpdate(channel: AppUpdateChannel = 'stable'): Promise<AppUpdate | null> {
+	const { checking, checkError } = appUpdateChannels[channel]
 	checking.value = true
 	checkError.value = null
 	try {
-		return (await actions.check?.()) ?? null
+		return (await actions.check?.(channel)) ?? null
 	} catch (error) {
 		checkError.value = error instanceof Error ? error.message : String(error)
 		throw error
@@ -184,14 +187,14 @@ export async function checkForAppUpdate(): Promise<AppUpdate | null> {
 	}
 }
 
-export async function downloadAvailableAppUpdate(): Promise<void> {
-	recordAppUpdateUserAction(undefined, 'available')
-	await actions.download?.()
+export async function downloadAvailableAppUpdate(channel: AppUpdateChannel = 'stable'): Promise<void> {
+	if (channel === 'stable') recordAppUpdateUserAction(undefined, 'available')
+	await actions.download?.(channel)
 }
 
-export async function installAvailableAppUpdate(): Promise<void> {
-	recordAppUpdateUserAction(undefined, 'downloaded')
-	await actions.install?.()
+export async function installAvailableAppUpdate(channel: AppUpdateChannel = 'stable'): Promise<void> {
+	if (channel === 'stable') recordAppUpdateUserAction(undefined, 'downloaded')
+	await actions.install?.(channel)
 }
 
 export async function openAppUpdateChangelog(): Promise<void> {

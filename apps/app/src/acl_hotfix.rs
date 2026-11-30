@@ -1,4 +1,21 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateCheckScope {
+    Automatic,
+    Stable,
+    Hotfix,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum UpdateChannel {
+    #[cfg(all(feature = "updater", windows, target_arch = "x86_64"))]
+    Stable,
+    #[cfg(all(feature = "updater", windows, target_arch = "x86_64"))]
+    Hotfix,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -14,8 +31,11 @@ enum HotfixCheck {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AclUpdateCheck {
-    hotfix: HotfixCheck,
-    update: Option<SelectedUpdate>,
+    hotfix: Option<HotfixCheck>,
+    stable_update: Option<SelectedUpdate>,
+    hotfix_update: Option<SelectedUpdate>,
+    preferred_channel: Option<UpdateChannel>,
+    stable_check_failed: bool,
 }
 
 #[derive(Serialize)]
@@ -25,26 +45,28 @@ struct SelectedUpdate {
     version: String,
     current_version: String,
     release_url: Option<String>,
+    channel: UpdateChannel,
 }
 
 #[tauri::command]
 pub async fn check_acl_updates(
     webview: tauri::Webview,
+    scope: Option<UpdateCheckScope>,
 ) -> crate::api::Result<Option<AclUpdateCheck>> {
     #[cfg(all(feature = "updater", windows, target_arch = "x86_64"))]
     if crate::are_updates_enabled() {
-        return Ok(Some(windows::check(webview).await?));
+        return Ok(Some(windows::check(webview, scope.unwrap_or(UpdateCheckScope::Automatic)).await));
     }
 
     #[cfg(not(all(feature = "updater", windows, target_arch = "x86_64")))]
-    let _ = webview;
+    let _ = (webview, scope);
 
     Ok(None)
 }
 
 #[cfg(all(feature = "updater", windows, target_arch = "x86_64"))]
 mod windows {
-    use super::{AclUpdateCheck, HotfixCheck, SelectedUpdate};
+    use super::{AclUpdateCheck, HotfixCheck, SelectedUpdate, UpdateChannel, UpdateCheckScope};
     use anyhow::{Context, Result, anyhow, ensure};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
@@ -224,36 +246,66 @@ mod windows {
         Ok(running == registered)
     }
 
-    pub(super) async fn check(webview: Webview) -> crate::api::Result<AclUpdateCheck> {
-        let (stable, hotfix) = tokio::join!(check_stable(&webview), check_hotfix(&webview));
-        let stable_version = stable.as_ref().ok().and_then(Option::as_ref)
-            .map(|update| update.version.as_str());
-        let (hotfix, candidate) = match hotfix {
-            Ok(Some((update, hotfix))) => {
-                // NSIS /UPDATE targets the registered installation. A portable copy
-                // can discover the hotfix and open the release page for manual use.
-                let candidate = (prefer_hotfix(stable_version, &update.version)
-                    && is_registered_installation().unwrap_or(false))
-                    .then(|| (update, Some(hotfix.release_url.clone())));
-                (HotfixCheck::Available { hotfix }, candidate)
-            }
-            Ok(None) => (HotfixCheck::Unavailable, None),
+    pub(super) async fn check(webview: Webview, scope: UpdateCheckScope) -> AclUpdateCheck {
+        let (stable, hotfix) = tokio::join!(
+            async {
+                if matches!(scope, UpdateCheckScope::Hotfix) {
+                    Ok(None)
+                } else {
+                    check_stable(&webview).await
+                }
+            },
+            async {
+                if matches!(scope, UpdateCheckScope::Stable) {
+                    return None;
+                }
+                Some(check_hotfix(&webview).await)
+            },
+        );
+        let stable_check_failed = stable.is_err();
+        let stable = match stable {
+            Ok(update) => update,
             Err(error) => {
-                tracing::debug!(%error, "Could not check the ACL hotfix feed");
-                (HotfixCheck::Failed, None)
+                tracing::debug!(%error, "Could not check the ACL stable feed");
+                None
             }
         };
-        let candidate = match candidate {
-            Some(candidate) => Some(candidate),
-            None => stable?.map(|update| (update, None)),
+        let (hotfix, hotfix_candidate) = match hotfix {
+            Some(Ok(Some((update, hotfix)))) => {
+                let candidate = is_registered_installation()
+                    .unwrap_or(false)
+                    .then(|| (update, hotfix.release_url.clone()));
+                (Some(HotfixCheck::Available { hotfix }), candidate)
+            }
+            Some(Ok(None)) => (Some(HotfixCheck::Unavailable), None),
+            Some(Err(error)) => {
+                tracing::debug!(%error, "Could not check the ACL hotfix feed");
+                (Some(HotfixCheck::Failed), None)
+            }
+            None => (None, None),
         };
-        let update = candidate.map(|(update, release_url)| SelectedUpdate {
+        let stable_version = stable.as_ref().map(|update| update.version.as_str());
+        let preferred_channel = if hotfix_candidate.as_ref().is_some_and(|(update, _)| {
+            prefer_hotfix(stable_version, &update.version)
+        }) {
+            Some(UpdateChannel::Hotfix)
+        } else {
+            stable.as_ref().map(|_| UpdateChannel::Stable)
+        };
+        let candidate = |update: Update, channel, release_url| SelectedUpdate {
             version: update.version.clone(),
             current_version: update.current_version.clone(),
             rid: webview.resources_table().add(update),
+            channel,
             release_url,
-        });
-        Ok(AclUpdateCheck { hotfix, update })
+        };
+        AclUpdateCheck {
+            hotfix,
+            stable_update: stable.map(|update| candidate(update, UpdateChannel::Stable, None)),
+            hotfix_update: hotfix_candidate.map(|(update, url)| candidate(update, UpdateChannel::Hotfix, Some(url))),
+            preferred_channel,
+            stable_check_failed,
+        }
     }
 
     #[cfg(test)]

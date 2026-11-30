@@ -8,7 +8,7 @@
 			'opacity-0 scale-[0.96]': finishedDownloading && !animateReadyPill,
 			'opacity-100 scale-100': finishedDownloading && animateReadyPill,
 		}"
-		:disabled="isUpdateDownloading"
+		:disabled="isUpdateDownloading || appUpdateTransferChannel === 'hotfix'"
 		:aria-busy="isUpdateDownloading"
 		@click="handleUpdateClick"
 	>
@@ -29,6 +29,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
 import {
 	appUpdateState,
+	appUpdateTransferChannel,
 	downloadAvailableAppUpdate,
 	installAvailableAppUpdate,
 } from '@/providers/app-update'
@@ -70,7 +71,7 @@ const showUpdatePill = computed(
 )
 const animateReadyPill = ref(false)
 const updateLabel = computed(() => {
-	if (isUpdateDownloading.value) {
+	if (isUpdateDownloading.value || appUpdateTransferChannel.value === 'hotfix') {
 		return formatMessage(messages.downloadingUpdate)
 	}
 

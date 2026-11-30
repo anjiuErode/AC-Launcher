@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Button, defineMessages, ProgressBar, useVIntl } from '@modrinth/ui'
+import { Button, defineMessages, ProgressBar, useFormatBytes, useVIntl } from '@modrinth/ui'
 import { getVersion } from '@tauri-apps/api/app'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -7,12 +7,15 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { aclHotfixState } from '@/providers/acl-hotfix'
 import {
 	appUpdateState,
+	appUpdateTransferChannel,
 	checkForAppUpdate,
 	downloadAvailableAppUpdate,
+	hotfixUpdateState,
 	installAvailableAppUpdate,
 } from '@/providers/app-update'
 
 const { formatMessage } = useVIntl()
+const formatBytes = useFormatBytes()
 
 const messages = defineMessages({
 	appName: {
@@ -29,7 +32,7 @@ const messages = defineMessages({
 	},
 	checkUpdate: {
 		id: 'app.settings.about.check-update',
-		defaultMessage: 'Check for updates',
+		defaultMessage: 'Check for stable updates',
 	},
 	checking: {
 		id: 'app.settings.about.checking',
@@ -62,6 +65,10 @@ const messages = defineMessages({
 	downloadUpdate: {
 		id: 'app.settings.about.download-update',
 		defaultMessage: 'Download update',
+	},
+	downloadSize: {
+		id: 'app.settings.about.download-size',
+		defaultMessage: 'Size {size}',
 	},
 	downloading: {
 		id: 'app.settings.about.downloading',
@@ -106,6 +113,22 @@ const messages = defineMessages({
 	openHotfix: {
 		id: 'app.settings.about.open-hotfix',
 		defaultMessage: 'View hotfix',
+	},
+	downloadHotfix: {
+		id: 'app.settings.about.download-hotfix',
+		defaultMessage: 'Download hotfix',
+	},
+	hotfixReady: {
+		id: 'app.settings.about.hotfix-ready',
+		defaultMessage: 'Hotfix downloaded. It will apply when ACL closes.',
+	},
+	restartForHotfix: {
+		id: 'app.settings.about.hotfix-restart-now',
+		defaultMessage: 'Restart now',
+	},
+	hotfixTransferFailed: {
+		id: 'app.settings.about.hotfix-transfer-failed',
+		defaultMessage: 'Could not download or install the hotfix. Try again.',
 	},
 	hotfixOpenFailed: {
 		id: 'app.settings.about.hotfix-open-failed',
@@ -161,11 +184,23 @@ let capabilityTimer: ReturnType<typeof setTimeout> | null = null
 const checking = computed(() => appUpdateState.checking.value)
 const downloading = computed(() => appUpdateState.downloading.value)
 const downloaded = computed(() => appUpdateState.finishedDownloading.value)
+const restarting = computed(() => appUpdateState.restarting.value)
 const progress = computed(() => appUpdateState.progress.value)
 const available = computed(() => appUpdateState.availableUpdate.value)
+const stableSize = computed(() => appUpdateState.updateSize.value)
 const checkError = computed(() => appUpdateState.checkError.value)
+const stableTransferError = computed(() => appUpdateState.transferError.value)
+const hotfixChecking = computed(() => hotfixUpdateState.checking.value)
+const hotfixAvailable = computed(() => hotfixUpdateState.availableUpdate.value)
+const hotfixDownloading = computed(() => hotfixUpdateState.downloading.value)
+const hotfixDownloaded = computed(() => hotfixUpdateState.finishedDownloading.value)
+const hotfixRestarting = computed(() => hotfixUpdateState.restarting.value)
+const hotfixProgress = computed(() => hotfixUpdateState.progress.value)
+const hotfixSize = computed(() => hotfixUpdateState.updateSize.value)
+const hotfixTransferError = computed(() => hotfixUpdateState.transferError.value)
 const hotfixOpenFailed = ref(false)
 const hotfixStatus = computed(() => {
+	if (hotfixChecking.value) return formatMessage(messages.hotfixChecking)
 	const result = aclHotfixState.value
 	switch (result.status) {
 		case 'available':
@@ -173,8 +208,6 @@ const hotfixStatus = computed(() => {
 				version: result.hotfix.version,
 				baseVersion: result.hotfix.baseVersion,
 			})
-		case 'checking':
-			return formatMessage(messages.hotfixChecking)
 		case 'failed':
 			return formatMessage(messages.hotfixFailed)
 		case 'unavailable':
@@ -239,6 +272,7 @@ async function checkNow() {
 }
 
 async function downloadNow() {
+	manualResult.value = null
 	try {
 		await downloadAvailableAppUpdate()
 	} catch {
@@ -247,11 +281,24 @@ async function downloadNow() {
 }
 
 async function installNow() {
+	manualResult.value = null
 	try {
 		await installAvailableAppUpdate()
 	} catch {
 		setResult(formatMessage(messages.updateFailed), true)
 	}
+}
+
+async function checkHotfixNow() {
+	await checkForAppUpdate('hotfix').catch(() => undefined)
+}
+
+function downloadHotfixNow() {
+	return downloadAvailableAppUpdate('hotfix')
+}
+
+function installHotfixNow() {
+	return installAvailableAppUpdate('hotfix')
 }
 
 watch(aclHotfixState, () => {
@@ -279,7 +326,7 @@ async function openHotfix() {
 			<p class="m-0 text-sm text-secondary">{{ formatMessage(messages.appSubtitle) }}</p>
 		</div>
 
-		<div class="flex flex-col gap-2.5">
+		<section class="flex flex-col gap-2.5" data-update-channel="stable">
 			<h3 class="m-0 text-base font-semibold text-contrast">
 				{{ formatMessage(messages.versionTitle) }}
 			</h3>
@@ -287,7 +334,7 @@ async function openHotfix() {
 				<span class="rounded-lg bg-bg-raised px-3 py-1.5 font-mono text-sm text-contrast">
 					v{{ version || '—' }}
 				</span>
-				<Button :disabled="!capabilityResolved || checking || downloading" @click="checkNow">
+				<Button :disabled="!capabilityResolved || checking" @click="checkNow">
 					{{ checking ? formatMessage(messages.checking) : formatMessage(messages.checkUpdate) }}
 				</Button>
 			</div>
@@ -310,32 +357,38 @@ async function openHotfix() {
 
 			<template v-if="available">
 				<div class="flex flex-wrap items-center gap-3">
-					<Button v-if="!downloaded" :disabled="downloading" @click="downloadNow">
+					<Button v-if="!downloaded" :disabled="!!appUpdateTransferChannel" @click="downloadNow">
 						{{
 							downloading
 								? formatMessage(messages.downloading)
 								: formatMessage(messages.downloadUpdate)
 						}}
 					</Button>
-					<Button v-else @click="installNow">
+					<Button v-else :disabled="restarting" @click="installNow">
 						{{ formatMessage(messages.restartInstall) }}
 					</Button>
 					<span v-if="downloaded" class="text-sm text-secondary">
 						{{ formatMessage(messages.downloadedHint) }}
 					</span>
+					<span v-else-if="stableSize !== null" class="text-sm text-secondary">
+						{{ formatMessage(messages.downloadSize, { size: formatBytes(stableSize) }) }}
+					</span>
 				</div>
 				<ProgressBar v-if="downloading" :progress="progress" />
 			</template>
-		</div>
+			<p v-if="stableTransferError" class="m-0 text-sm text-red" role="status">
+				{{ formatMessage(messages.updateFailed) }}
+			</p>
+		</section>
 
-		<section class="flex flex-col gap-2.5">
+		<section class="flex flex-col gap-2.5" data-update-channel="hotfix">
 			<h3 class="m-0 text-base font-semibold text-contrast">
 				{{ formatMessage(messages.hotfixTitle) }}
 			</h3>
 			<p
 				v-if="hotfixStatus"
 				class="m-0 text-sm"
-				:class="aclHotfixState.status === 'failed' ? 'text-red' : 'text-secondary'"
+				:class="!hotfixChecking && aclHotfixState.status === 'failed' ? 'text-red' : 'text-secondary'"
 				role="status"
 			>
 				{{ hotfixStatus }}
@@ -350,19 +403,39 @@ async function openHotfix() {
 				<Button
 					:disabled="
 						!updatesEnabled ||
-						checking ||
-						downloading ||
-						aclHotfixState.status === 'checking' ||
+						hotfixChecking ||
 						aclHotfixState.status === 'unsupported'
 					"
-					@click="checkNow"
+					@click="checkHotfixNow"
 				>
-					{{ formatMessage(messages.checkHotfix) }}
+					{{ formatMessage(hotfixChecking ? messages.hotfixChecking : messages.checkHotfix) }}
 				</Button>
 				<Button v-if="aclHotfixState.status === 'available'" @click="openHotfix">
 					{{ formatMessage(messages.openHotfix) }}
 				</Button>
+				<template v-if="hotfixAvailable">
+					<Button
+						v-if="!hotfixDownloaded"
+						:disabled="!!appUpdateTransferChannel"
+						@click="downloadHotfixNow"
+					>
+						{{ formatMessage(hotfixDownloading ? messages.downloading : messages.downloadHotfix) }}
+					</Button>
+					<Button v-else :disabled="hotfixRestarting" @click="installHotfixNow">
+						{{ formatMessage(messages.restartForHotfix) }}
+					</Button>
+					<span v-if="hotfixDownloaded" class="text-sm text-secondary">
+						{{ formatMessage(messages.hotfixReady) }}
+					</span>
+					<span v-else-if="hotfixSize !== null" class="text-sm text-secondary">
+						{{ formatMessage(messages.downloadSize, { size: formatBytes(hotfixSize) }) }}
+					</span>
+				</template>
 			</div>
+			<ProgressBar v-if="hotfixDownloading" :progress="hotfixProgress" />
+			<p v-if="hotfixTransferError" class="m-0 text-sm text-red" role="status">
+				{{ formatMessage(messages.hotfixTransferFailed) }}
+			</p>
 			<p v-if="hotfixOpenFailed" class="m-0 text-sm text-red" role="status">
 				{{ formatMessage(messages.hotfixOpenFailed) }}
 			</p>

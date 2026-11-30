@@ -5,6 +5,7 @@ import { computed } from 'vue'
 
 import {
 	appUpdateState,
+	appUpdateTransferChannel,
 	downloadAvailableAppUpdate,
 	installAvailableAppUpdate,
 } from '@/providers/app-update'
@@ -56,7 +57,7 @@ const isUpdateDownloading = computed(
 )
 
 async function handleUpdateClick() {
-	if (isUpdateDownloading.value) {
+	if (isUpdateDownloading.value || appUpdateTransferChannel.value === 'hotfix') {
 		return
 	}
 
@@ -100,7 +101,7 @@ async function handleUpdateClick() {
 					<Button
 						type="colored"
 						color="brand"
-						:disabled="isUpdateDownloading"
+						:disabled="isUpdateDownloading || appUpdateTransferChannel === 'hotfix'"
 						:aria-busy="isUpdateDownloading"
 						@click="handleUpdateClick"
 					>

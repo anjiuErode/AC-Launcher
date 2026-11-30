@@ -2537,7 +2537,7 @@
 		"message": "检查热补丁"
 	},
 	"app.settings.about.check-update": {
-		"message": "检查最新版本"
+		"message": "检查正式版更新"
 	},
 	"app.settings.about.checking": {
 		"message": "检查中…"
@@ -2569,6 +2569,12 @@
 	"app.settings.about.download-update": {
 		"message": "下载更新"
 	},
+	"app.settings.about.download-hotfix": {
+		"message": "下载热补丁"
+	},
+	"app.settings.about.download-size": {
+		"message": "大小 {size}"
+	},
 	"app.settings.about.downloaded-hint": {
 		"message": "更新已下载，重启后自动安装。"
 	},
@@ -2583,6 +2589,15 @@
 	},
 	"app.settings.about.hotfix-failed": {
 		"message": "无法检查热补丁，请稍后重试。"
+	},
+	"app.settings.about.hotfix-ready": {
+		"message": "热补丁已下载，退出 ACL 时会自动应用。"
+	},
+	"app.settings.about.hotfix-restart-now": {
+		"message": "立即重启"
+	},
+	"app.settings.about.hotfix-transfer-failed": {
+		"message": "无法下载或安装热补丁，请重试。"
 	},
 	"app.settings.about.hotfix-open-failed": {
 		"message": "无法打开热补丁发布页面。"

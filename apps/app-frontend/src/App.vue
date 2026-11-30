@@ -139,11 +139,14 @@ import {
 	screenshotKeys,
 } from '@/pages/instance/query-options'
 import { createAppClient } from '@/platform/modrinth-client'
-import { checkAclUpdates } from '@/providers/acl-hotfix'
+import { checkAclUpdates, setAclHotfixState } from '@/providers/acl-hotfix'
 import {
+	appUpdateChannels,
 	appUpdateState,
+	appUpdateTransferChannel,
 	downloadAvailableAppUpdate,
 	getNextAppUpdatePopupTime,
+	hotfixUpdateState,
 	installAvailableAppUpdate,
 	markAppUpdateActionable,
 	markAppUpdatePopupShown,
@@ -490,6 +493,7 @@ onUnmounted(async () => {
 	document.querySelector('body').removeEventListener('contextmenu', handleContextMenu)
 	unlistenEditMenu?.()
 	clearDelayedUpdatePopup()
+	stopUpdateChecks()
 
 	await unlistenUpdateDownload?.()
 })
@@ -1282,17 +1286,22 @@ const appUpdateDownload = {
 	progress: appUpdateState.progress,
 	version: ref(),
 }
+const hotfixUpdateDownload = {
+	progress: hotfixUpdateState.progress,
+	version: ref(),
+}
 let unlistenUpdateDownload
 
 const {
 	metered,
 	finishedDownloading,
-	downloading,
-	restarting,
 	availableUpdate,
 	updateSize,
 	updatesEnabled,
 } = appUpdateState
+const restarting = computed(
+	() => appUpdateState.restarting.value || hotfixUpdateState.restarting.value,
+)
 let delayedUpdatePopupTimeout = null
 
 const updatePopupMessages = defineMessages({
@@ -1366,7 +1375,7 @@ function scheduleDelayedUpdatePopup() {
 
 function showDelayedUpdatePopup() {
 	const update = availableUpdate.value
-	if (!update) {
+	if (!update || appUpdateTransferChannel.value === 'hotfix') {
 		return
 	}
 
@@ -1443,57 +1452,130 @@ async function closeUpdateResource(rid) {
 	}
 }
 
-let updateCheckInFlight = null
-let autoDownloadRequested = false
+const latestUpdateCheck = { stable: 0, hotfix: 0 }
+const manualUpdateChecks = { stable: null, hotfix: null }
+let updatePollTimer
+let linuxUpdatePollTimer
+let updateChecksStopped = false
 
-function runUpdateCheck({ autoDownload } = { autoDownload: true }) {
-	autoDownloadRequested ||= autoDownload
-	updateCheckInFlight ??= checkAndApplyUpdate().finally(() => {
-		updateCheckInFlight = null
-		autoDownloadRequested = false
-	})
-	return updateCheckInFlight
+function stopUpdateChecks() {
+	updateChecksStopped = true
+	clearTimeout(updatePollTimer)
+	clearInterval(linuxUpdatePollTimer)
+	for (const channel of Object.values(appUpdateChannels)) {
+		if (!channel.downloading.value) void closeUpdateResource(channel.availableUpdate.value?.rid)
+	}
 }
 
-async function checkAndApplyUpdate() {
-	const result = await checkAclUpdates()
-	const update = result === null ? await invoke('plugin:updater|check') : result.update
-	appUpdateState.checkError.value = null
-	const current = availableUpdate.value
-	if (current && (downloading.value || finishedDownloading.value || restarting.value)) {
+async function applyProbedUpdate(channel, update, revision) {
+	const state = appUpdateChannels[channel]
+	const current = state.availableUpdate.value
+	if (
+		updateChecksStopped ||
+		latestUpdateCheck[channel] !== revision ||
+		appUpdateTransferChannel.value === channel
+	) {
 		await closeUpdateResource(update?.rid)
-		if (autoDownloadRequested && finishedDownloading.value) scheduleDelayedUpdatePopup()
 		return current
 	}
-	if (!update) {
-		console.log('No update available')
-		return null
-	}
-
-	if (current && update.version === current.version && update.releaseUrl === current.releaseUrl) {
+	if (update && update.channel !== channel) {
 		await closeUpdateResource(update.rid)
-	} else {
-		appUpdateDownload.progress.value = 0
-		updateSize.value = null
-		availableUpdate.value = update
-		await closeUpdateResource(current?.rid)
-		console.log(`Update ${update.version} is available.`)
+		throw new Error('Update channel does not match the requested feed')
+	}
+	if (current && update && update.version === current.version && update.releaseUrl === current.releaseUrl) {
+		await closeUpdateResource(update.rid)
+		return current
+	}
+	state.progress.value = 0
+	state.updateSize.value = null
+	state.transferError.value = null
+	state.availableUpdate.value = update
+	if (update) {
 		getUpdateSize(update.rid)
 			.then((size) => {
-				if (availableUpdate.value?.rid === update.rid) updateSize.value = size
+				if (state.availableUpdate.value?.rid === update.rid) state.updateSize.value = size
 			})
 			.catch((error) => console.warn('Could not read update size:', error))
 	}
+	await closeUpdateResource(current?.rid)
+	return update
+}
 
-	const selected = availableUpdate.value
-	metered.value = await isNetworkMetered()
-	if (!metered.value && autoDownloadRequested) {
-		void downloadUpdate(selected)
-	} else {
-		markAppUpdateActionable(selected.version)
-		if (autoDownloadRequested) scheduleDelayedUpdatePopup()
+async function checkAndApplyUpdates(scope) {
+	const stableRevision = scope === 'hotfix' ? null : ++latestUpdateCheck.stable
+	const hotfixRevision = scope === 'stable' ? null : ++latestUpdateCheck.hotfix
+	let result
+	let stableUpdate
+	try {
+		result = await checkAclUpdates(scope)
+		if (stableRevision !== null) {
+			if (result === null) {
+				const update = await invoke('plugin:updater|check')
+				stableUpdate = update ? { ...update, channel: 'stable' } : null
+			} else {
+				stableUpdate = result.stableUpdate
+			}
+		}
+	} catch (error) {
+		if (!updateChecksStopped && hotfixRevision !== null && latestUpdateCheck.hotfix === hotfixRevision) {
+			setAclHotfixState({ status: 'failed' })
+		}
+		throw error
 	}
-	return selected
+
+	const stableError = result?.stableCheckFailed
+		? new Error(formatMessage(messages.updateCheckFailed))
+		: null
+	const apply = []
+	if (stableRevision !== null) {
+		if (!updateChecksStopped && latestUpdateCheck.stable === stableRevision) {
+			appUpdateState.checkError.value = stableError?.message ?? null
+		}
+		if (!stableError) apply.push(applyProbedUpdate('stable', stableUpdate, stableRevision))
+	}
+	if (hotfixRevision !== null) {
+		const hotfix = result?.hotfix ?? { status: 'unsupported' }
+		if (!updateChecksStopped && latestUpdateCheck.hotfix === hotfixRevision) {
+			setAclHotfixState(hotfix)
+		}
+		if (hotfix.status !== 'failed' || result?.hotfixUpdate) {
+			apply.push(applyProbedUpdate('hotfix', result?.hotfixUpdate ?? null, hotfixRevision))
+		}
+	}
+	await Promise.all(apply)
+
+	if (scope === 'automatic' && !updateChecksStopped) {
+		const preferredChannel = result === null ? (stableUpdate && 'stable') : result.preferredChannel
+		metered.value = await isNetworkMetered().catch((error) => {
+			console.warn('Could not determine whether the connection is metered:', error)
+			return true
+		})
+		const preferredRevision = preferredChannel === 'stable' ? stableRevision : hotfixRevision
+		const selected =
+			preferredChannel &&
+			latestUpdateCheck[preferredChannel] === preferredRevision &&
+			appUpdateChannels[preferredChannel].availableUpdate.value
+		if (!updateChecksStopped && selected && !metered.value && !appUpdateTransferChannel.value) {
+			void downloadUpdate(selected)
+		} else if (!updateChecksStopped && (!appUpdateTransferChannel.value || appUpdateTransferChannel.value === 'stable')) {
+			const stable = availableUpdate.value
+			if (stable) {
+				markAppUpdateActionable(stable.version, getCurrentUpdatePromptStage())
+				scheduleDelayedUpdatePopup()
+			}
+		}
+	}
+	if (stableError && !updateChecksStopped && latestUpdateCheck.stable === stableRevision) {
+		throw stableError
+	}
+	return scope === 'hotfix' ? hotfixUpdateState.availableUpdate.value : availableUpdate.value
+}
+
+function runManualUpdateCheck(channel) {
+	manualUpdateChecks[channel] ??= checkAndApplyUpdates(channel).finally(() => {
+		manualUpdateChecks[channel] = null
+	})
+	return manualUpdateChecks[channel]
 }
 
 async function checkUpdates() {
@@ -1505,6 +1587,7 @@ async function checkUpdates() {
 		} catch (error) {
 			console.error('Failed to detect update capability:', error)
 		}
+		if (updateChecksStopped) return
 		appUpdateState.updatesCapabilityResolved.value = true
 		updatesEnabled.value = updatesAvailable
 
@@ -1513,13 +1596,14 @@ async function checkUpdates() {
 
 			if (os.value === 'Linux' && !isDevEnvironment.value) {
 				checkLinuxUpdates()
-				setInterval(checkLinuxUpdates, 5 * 60 * 1000)
+				linuxUpdatePollTimer ??= setInterval(checkLinuxUpdates, 5 * 60 * 1000)
 			}
 			return
 		}
 
-		await runUpdateCheck({ autoDownload: true })
+		await checkAndApplyUpdates('automatic')
 	} catch (error) {
+		if (updateChecksStopped) return
 		// 关键：检查失败也必须继续轮询，否则一次网络抖动会让更新检查永久失效
 		console.error('Update check failed:', error)
 		appUpdateState.checkError.value =
@@ -1530,12 +1614,7 @@ async function checkUpdates() {
 			handleError(new Error(formatMessage(messages.updateCheckFailed)))
 		}
 	} finally {
-		setTimeout(
-			() => {
-				checkUpdates()
-			},
-			5 /* min */ * 60 /* sec */ * 1000 /* ms */,
-		)
+		if (!updateChecksStopped) updatePollTimer = setTimeout(checkUpdates, 5 * 60 * 1000)
 	}
 }
 
@@ -1567,8 +1646,8 @@ async function checkLinuxUpdates() {
 	}
 }
 
-async function downloadAvailableUpdate() {
-	return downloadUpdate(availableUpdate.value)
+async function downloadAvailableUpdate(channel) {
+	return downloadUpdate(appUpdateChannels[channel].availableUpdate.value)
 }
 
 async function downloadUpdate(versionToDownload) {
@@ -1577,51 +1656,65 @@ async function downloadUpdate(versionToDownload) {
 		return
 	}
 
-	if (downloading.value || finishedDownloading.value || restarting.value) {
-		console.error(`Update ${versionToDownload.version} already downloading`)
-		return
-	}
+	if (appUpdateTransferChannel.value || updateChecksStopped) return
 
 	console.log(`Downloading update ${versionToDownload.version}`)
-	downloading.value = true
+	const channel = versionToDownload.channel
+	const state = appUpdateChannels[channel]
+	const download = channel === 'stable' ? appUpdateDownload : hotfixUpdateDownload
+	appUpdateTransferChannel.value = channel
+	state.progress.value = 0
+	state.transferError.value = null
+	state.downloading.value = true
 
 	try {
 		unlistenUpdateDownload = await subscribeToDownloadProgress(
 			appEvents,
-			appUpdateDownload,
+			download,
 			versionToDownload.version,
 		)
 		await enqueueUpdateForInstallation(versionToDownload.rid)
-		finishedDownloading.value = true
-		markAppUpdateActionable(versionToDownload.version, 'downloaded')
-		scheduleDelayedUpdatePopup()
+		state.finishedDownloading.value = true
+		state.progress.value = 1
+		if (channel === 'stable' && !updateChecksStopped) {
+			markAppUpdateActionable(versionToDownload.version, 'downloaded')
+			scheduleDelayedUpdatePopup()
+		}
 	} catch (e) {
-		appUpdateDownload.progress.value = 0
-		handleError(e)
+		state.progress.value = 0
+		state.transferError.value = e instanceof Error ? e.message : String(e)
+		if (channel === 'stable' && !updateChecksStopped) handleError(e)
 	} finally {
-		downloading.value = false
+		state.downloading.value = false
 		unlistenUpdateDownload?.()
 		unlistenUpdateDownload = null
+		if (!state.finishedDownloading.value) appUpdateTransferChannel.value = null
+		if (updateChecksStopped) await closeUpdateResource(versionToDownload.rid)
 	}
 }
 
-async function installUpdate() {
-	restarting.value = true
+async function installUpdate(channel) {
+	const state = appUpdateChannels[channel]
+	if (appUpdateTransferChannel.value !== channel || !state.finishedDownloading.value || state.restarting.value) return
+	state.restarting.value = true
+	state.transferError.value = null
 
 	try {
 		await setRestartAfterPendingUpdate(true)
-	} catch (e) {
-		restarting.value = false
-		handleError(e)
-		return
-	}
-	setTimeout(async () => {
+		await new Promise((resolve) => setTimeout(resolve, 250))
 		await handleClose()
-	}, 250)
+	} catch (e) {
+		state.restarting.value = false
+		state.transferError.value = e instanceof Error ? e.message : String(e)
+		if (channel === 'stable') handleError(e)
+		await setRestartAfterPendingUpdate(false).catch((error) =>
+			console.warn('Could not clear the update restart request:', error),
+		)
+	}
 }
 
 setAppUpdateActions({
-	check: () => runUpdateCheck({ autoDownload: false }),
+	check: runManualUpdateCheck,
 	download: downloadAvailableUpdate,
 	install: installUpdate,
 	changelog: () =>

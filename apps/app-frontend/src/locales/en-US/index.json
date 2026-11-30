@@ -2445,7 +2445,7 @@
 		"message": "Check for hotfixes"
 	},
 	"app.settings.about.check-update": {
-		"message": "Check for updates"
+		"message": "Check for stable updates"
 	},
 	"app.settings.about.checking": {
 		"message": "Checking…"
@@ -2477,6 +2477,12 @@
 	"app.settings.about.download-update": {
 		"message": "Download update"
 	},
+	"app.settings.about.download-hotfix": {
+		"message": "Download hotfix"
+	},
+	"app.settings.about.download-size": {
+		"message": "Size {size}"
+	},
 	"app.settings.about.downloaded-hint": {
 		"message": "Update downloaded. Restart to install it."
 	},
@@ -2491,6 +2497,15 @@
 	},
 	"app.settings.about.hotfix-failed": {
 		"message": "Could not check for hotfixes. Try again later."
+	},
+	"app.settings.about.hotfix-ready": {
+		"message": "Hotfix downloaded. It will apply when ACL closes."
+	},
+	"app.settings.about.hotfix-restart-now": {
+		"message": "Restart now"
+	},
+	"app.settings.about.hotfix-transfer-failed": {
+		"message": "Could not download or install the hotfix. Try again."
 	},
 	"app.settings.about.hotfix-open-failed": {
 		"message": "Could not open the hotfix release page."

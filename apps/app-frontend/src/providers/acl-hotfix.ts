@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { readonly, ref } from 'vue'
 
-import type { AppUpdate } from './app-update'
+import type { AppUpdate, AppUpdateChannel } from './app-update'
 
 interface AclHotfix {
 	version: string
@@ -10,27 +10,26 @@ interface AclHotfix {
 	releaseUrl: string
 }
 
-type HotfixCheckResult =
+export type HotfixCheckResult =
 	| { status: 'unsupported' | 'unavailable' | 'failed' }
 	| { status: 'available'; hotfix: AclHotfix }
 
 interface AclUpdateCheck {
-	hotfix: HotfixCheckResult
-	update: AppUpdate | null
+	hotfix: HotfixCheckResult | null
+	stableUpdate: AppUpdate | null
+	hotfixUpdate: AppUpdate | null
+	preferredChannel: AppUpdateChannel | null
+	stableCheckFailed: boolean
 }
 
-const state = ref<HotfixCheckResult | { status: 'idle' | 'checking' }>({ status: 'idle' })
+const state = ref<HotfixCheckResult | { status: 'idle' }>({ status: 'idle' })
 
 export const aclHotfixState = readonly(state)
 
-export async function checkAclUpdates(): Promise<AclUpdateCheck | null> {
-	state.value = { status: 'checking' }
-	try {
-		const result = await invoke<AclUpdateCheck | null>('check_acl_updates')
-		state.value = result?.hotfix ?? { status: 'unsupported' }
-		return result
-	} catch (error) {
-		state.value = { status: 'failed' }
-		throw error
-	}
+export function setAclHotfixState(result: HotfixCheckResult): void {
+	state.value = result
+}
+
+export function checkAclUpdates(scope: AppUpdateChannel | 'automatic'): Promise<AclUpdateCheck | null> {
+	return invoke('check_acl_updates', { scope })
 }

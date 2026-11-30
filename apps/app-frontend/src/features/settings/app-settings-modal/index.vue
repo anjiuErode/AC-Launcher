@@ -331,6 +331,9 @@ function showInstanceDefaults(tab: InstanceDefaultsTab): void {
 defineExpose({ show, showFeatureFlags, showSyncedOptions, showInstanceDefaults })
 
 const { progress, version: downloadingVersion } = injectAppUpdateDownloadProgress()
+const aboutTabActive = computed(
+	() => availableTabs.value[modal.value?.selectedTab ?? -1]?.content === AboutLauncherSettings,
+)
 
 const { data: appInfo } = useQuery({
 	queryKey: ['app-info'],
@@ -424,7 +427,7 @@ const messages = defineMessages({
 		<template #footer>
 			<div class="mt-auto text-secondary text-sm">
 				<div class="mb-3">
-					<template v-if="progress > 0 && progress < 1">
+					<template v-if="!aboutTabActive && progress > 0 && progress < 1">
 						<p class="m-0 mb-2">
 							{{ formatMessage(messages.downloading, { version: downloadingVersion }) }}
 						</p>

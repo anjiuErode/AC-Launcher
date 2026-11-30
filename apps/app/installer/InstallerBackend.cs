@@ -55,13 +55,18 @@ namespace AclSetup
 
 		public ExistingInstallation FindInstallation()
 		{
+			return FindInstallation(false);
+		}
+
+		private ExistingInstallation FindInstallation(bool allowVersionMismatch)
+		{
 			var pending = Path.Combine(RelocationHome, "pending.txt");
 			if (File.Exists(pending))
 				throw new InvalidOperationException("检测到上次安装目录迁移未完成。请根据恢复记录检查安装后重试：" + pending);
-			return ReadCurrentInstallation();
+			return ReadCurrentInstallation(allowVersionMismatch);
 		}
 
-		private ExistingInstallation ReadCurrentInstallation()
+		private ExistingInstallation ReadCurrentInstallation(bool allowVersionMismatch = false)
 		{
 			if (!Environment.Is64BitOperatingSystem)
 				throw new InvalidOperationException("此安装包需要 64 位 Windows。");
@@ -73,7 +78,8 @@ namespace AclSetup
 
 			var current = ReadInstallation(RegistryView.Registry64);
 			var legacy = ReadInstallation(RegistryView.Registry32);
-			if (legacy != null && !SameInstallation(current, legacy))
+			if (legacy != null && (current == null || !SamePath(current.Directory, legacy.Directory)
+				|| (!allowVersionMismatch && !SameInstallation(current, legacy))))
 				throw BadRegistration();
 			return current;
 		}
@@ -488,13 +494,20 @@ namespace AclSetup
 
 		private static void EnsureNotRunning(SecurityIdentifier user)
 		{
+			if (IsLauncherRunning(user))
+				throw new InvalidOperationException("ACL 正在运行。请退出启动器后重试。");
+		}
+
+		private static bool IsLauncherRunning(SecurityIdentifier user)
+		{
 			int session;
 			using (var current = Process.GetCurrentProcess())
 				session = current.SessionId;
 
-			foreach (var process in Process.GetProcessesByName("ACL"))
+			var processes = Process.GetProcessesByName("ACL");
+			try
 			{
-				using (process)
+				foreach (var process in processes)
 				{
 					bool running;
 					try
@@ -505,8 +518,14 @@ namespace AclSetup
 					catch (InvalidOperationException) { continue; }
 					catch (Win32Exception) { running = true; }
 					if (running)
-						throw new InvalidOperationException("ACL 正在运行。请退出启动器后重试。");
+						return true;
 				}
+				return false;
+			}
+			finally
+			{
+				foreach (var process in processes)
+					process.Dispose();
 			}
 		}
 

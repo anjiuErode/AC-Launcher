@@ -1,0 +1,42 @@
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+	<PropertyGroup>
+		<CompilerDirectory>$(SystemRoot)\Microsoft.NET\Framework64\v4.0.30319</CompilerDirectory>
+		<SourceDirectory>$(MSBuildThisFileDirectory)</SourceDirectory>
+		<OutputDirectory>$([System.IO.Path]::GetDirectoryName('$(OutputFile)'))</OutputDirectory>
+		<IntermediateDirectory>$(OutputDirectory)\acl-hotfix-obj</IntermediateDirectory>
+		<CompressedPayload>$(IntermediateDirectory)\ACL.exe.gz</CompressedPayload>
+		<HotfixCoreVersion>$([System.Text.RegularExpressions.Regex]::Replace('$(HotfixVersion)', '-hotfix\.[0-9]+$', ''))</HotfixCoreVersion>
+	</PropertyGroup>
+	<Target Name="Build">
+		<Error Condition="'$(OutputFile)' == '' Or '$(OutputDirectory)' == ''" Text="Set OutputFile to the absolute path of the patch executable." />
+		<Error Condition="!Exists('$(AppPath)')" Text="Set AppPath to the updated ACL.exe." />
+		<Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(HotfixVersion)', '^[0-9]+\.[0-9]+\.[0-9]+-hotfix\.[1-9][0-9]*$'))" Text="Set HotfixVersion to the embedded ACL hotfix version." />
+		<Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(BaseVersion)', '^[0-9]+\.[0-9]+\.[0-9]+$'))" Text="Set BaseVersion to the supported stable ACL version." />
+		<MakeDir Directories="$(OutputDirectory);$(IntermediateDirectory)" />
+		<GetFileHash Files="$(AppPath)" Algorithm="SHA256">
+			<Output TaskParameter="Hash" PropertyName="AppHash" />
+		</GetFileHash>
+		<Exec EnvironmentVariables="ACL_PATCH_INPUT=$(AppPath);ACL_PATCH_PAYLOAD=$(CompressedPayload)"
+			Command='powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference = &apos;Stop&apos;; $inputFile = [IO.File]::OpenRead($env:ACL_PATCH_INPUT); try { $outputFile = [IO.File]::Create($env:ACL_PATCH_PAYLOAD); try { $gzip = [IO.Compression.GZipStream]::new($outputFile, [IO.Compression.CompressionLevel]::Optimal, $true); try { $inputFile.CopyTo($gzip) } finally { $gzip.Dispose() } } finally { $outputFile.Dispose() } } finally { $inputFile.Dispose() }"' />
+		<WriteLinesToFile File="$(IntermediateDirectory)\app.sha256" Lines="$(AppHash)" Overwrite="true" Encoding="ASCII" />
+		<WriteLinesToFile File="$(IntermediateDirectory)\version.txt" Lines="$(HotfixVersion)" Overwrite="true" Encoding="ASCII" />
+		<WriteLinesToFile File="$(IntermediateDirectory)\base.txt" Lines="$(BaseVersion)" Overwrite="true" Encoding="ASCII" />
+		<WriteLinesToFile File="$(IntermediateDirectory)\VersionInfo.cs"
+			Lines="[assembly: System.Reflection.AssemblyTitle(&quot;ACL Hotfix&quot;)];[assembly: System.Reflection.AssemblyCompany(&quot;ANJIU&quot;)];[assembly: System.Reflection.AssemblyProduct(&quot;ACL Hotfix&quot;)];[assembly: System.Reflection.AssemblyFileVersion(&quot;$(HotfixCoreVersion).0&quot;)];[assembly: System.Reflection.AssemblyInformationalVersion(&quot;$(HotfixVersion)&quot;)]"
+			Overwrite="true" Encoding="ASCII" />
+		<ItemGroup>
+			<CompilerArgument Include="/nologo;/warnaserror+;/optimize+;/target:winexe;/platform:x64;/langversion:5;/codepage:65001" />
+			<CompilerArgument Include="/out:&quot;$(OutputFile)&quot;" />
+			<CompilerArgument Include="/win32manifest:&quot;$(SourceDirectory)AclInstaller.manifest&quot;" />
+			<CompilerArgument Include="/win32icon:&quot;$(SourceDirectory)..\icons\icon.ico&quot;" />
+			<CompilerArgument Include="/resource:&quot;$(CompressedPayload)&quot;,AclHotfix.Payload" />
+			<CompilerArgument Include="/resource:&quot;$(IntermediateDirectory)\base.txt&quot;,AclHotfix.BaseVersion" />
+			<CompilerArgument Include="/resource:&quot;$(IntermediateDirectory)\app.sha256&quot;,AclSetup.AppSha256" />
+			<CompilerArgument Include="/resource:&quot;$(IntermediateDirectory)\version.txt&quot;,AclSetup.Version" />
+			<CompilerArgument Include="&quot;$(SourceDirectory)HotfixProgram.cs&quot;;&quot;$(SourceDirectory)HotfixTransaction.cs&quot;;&quot;$(SourceDirectory)UpdateInvocation.cs&quot;" />
+			<CompilerArgument Include="&quot;$(SourceDirectory)InstallerBackend.cs&quot;;&quot;$(SourceDirectory)InstallationRelocation.cs&quot;;&quot;$(IntermediateDirectory)\VersionInfo.cs&quot;" />
+		</ItemGroup>
+		<WriteLinesToFile File="$(IntermediateDirectory)\compiler.rsp" Lines="@(CompilerArgument)" Overwrite="true" Encoding="UTF-8" />
+		<Exec WorkingDirectory="$(SourceDirectory)" Command="&quot;$(CompilerDirectory)\csc.exe&quot; @&quot;$(IntermediateDirectory)\compiler.rsp&quot;" />
+	</Target>
+</Project>
